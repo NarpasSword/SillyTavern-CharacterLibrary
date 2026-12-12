@@ -2,6 +2,7 @@
 
 import { BrowseView } from '../browse-view.js';
 import CoreAPI from '../../core-api.js';
+import { cacheGet, cacheSet, cacheClear, tokenKey, FOLLOWS_TTL_MS, TIMELINE_TTL_MS, TAGS_TTL_MS } from './chub-timeline-cache.js';
 import { IMG_PLACEHOLDER, formatNumber, BROWSE_PURIFY_CONFIG, skeletonLines, deferRender, deferCall, isMobileMode, finishBrowseImport, proxyEncode, readJsonClassified, renderBrowseError } from '../provider-utils.js';
 import {
     CHUB_API_BASE,
@@ -115,6 +116,53 @@ let chubUserFavoriteIds = new Set(); // Cache of user's favorited character IDs
 let chubFavoriteIdsFetchedAt = 0;    // lets per-card reads reuse the Set instead of refetching 500 rows
 let chubTimelineRenderToken = 0; // Cancels in-flight chunked timeline renders
 let chubTimelineLoadInFlight = false;
+let chubTimelineProgressTimer = 0;   // throttled render while the Following page is still loading
+let chubTimelineProgressLast = 0;
+
+// Persistent Following-page cache (chub-timeline-cache.js), partitioned by token hash and NSFW mode
+const chubTimelineCacheKey = () => `timeline:${tokenKey(chubToken)}:${chubNsfwEnabled ? 1 : 0}`;
+const chubFollowsCacheKey = () => `follows:${tokenKey(chubToken)}`;
+
+function saveChubTimelineCache() {
+    if (!chubToken || chubTimelineCharacters.length === 0) return;
+    cacheSet(chubTimelineCacheKey(), {
+        chars: chubTimelineCharacters,
+        cursor: chubTimelineCursor,
+        hasMore: !!chubTimelineHasMore,
+        page: chubTimelinePage,
+        authorPage: chubTimelineAuthorPage,
+        authorHasMore: !!chubTimelineAuthorHasMore,
+    });
+}
+
+/** Follow/unfollow changes who appears on the Following page: drop both caches for this account. */
+function invalidateChubFollowCaches() {
+    if (!chubToken) return;
+    const k = tokenKey(chubToken);
+    cacheClear(`follows:${k}`);
+    cacheClear(`timeline:${k}:`);
+}
+
+/**
+ * Re-render the Following grid while results are still arriving, at most every 1.2 s, so cards
+ * show as soon as the first response lands instead of after every request has finished.
+ */
+function scheduleChubTimelineProgressRender() {
+    if (chubTimelineProgressTimer) return;
+    const wait = Math.max(0, chubTimelineProgressLast + 1200 - Date.now());
+    chubTimelineProgressTimer = setTimeout(() => {
+        chubTimelineProgressTimer = 0;
+        chubTimelineProgressLast = Date.now();
+        if (chubViewMode !== 'timeline' || chubTimelineCharacters.length === 0) return;
+        if (getCurrentView() !== 'online') return;
+        renderChubTimeline();
+    }, wait);
+}
+
+function cancelChubTimelineProgressRender() {
+    clearTimeout(chubTimelineProgressTimer);
+    chubTimelineProgressTimer = 0;
+}
 let chubCardLookup = new Map();
 let chubTimelineLookup = new Map();
 let chubDelegatesInitialized = false;
@@ -265,6 +313,7 @@ class ChubBrowseView extends BrowseView {
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
             if (chubMyFollowsList) chubMyFollowsList.add(username.toLowerCase());
+            invalidateChubFollowCaches();
             showToast(`Now following ${username}!`, 'success');
             return { id: username.toLowerCase(), name: username, username };
         } catch (e) {
@@ -283,6 +332,7 @@ class ChubBrowseView extends BrowseView {
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
             if (chubMyFollowsList) chubMyFollowsList.delete(id.toLowerCase());
+            invalidateChubFollowCaches();
             showToast(`Unfollowed ${id}`, 'info');
             return true;
         } catch (e) {
@@ -377,6 +427,7 @@ class ChubBrowseView extends BrowseView {
                     await supplementTimelineWithAuthorFetches(chubTimelineAuthorPage);
                     renderChubTimeline(true);
                     chubBrowseView.updateLoadMoreVisibility('chubTimelineLoadMore', chubTimelineAuthorHasMore, true);
+                    saveChubTimelineCache();
                 }
             } finally {
                 chubTimelineLoadInFlight = false;
@@ -1022,6 +1073,7 @@ function initChubView() {
                 await supplementTimelineWithAuthorFetches(chubTimelineAuthorPage);
                 renderChubTimeline();
                 chubBrowseView.updateLoadMoreVisibility('chubTimelineLoadMore', chubTimelineAuthorHasMore, true);
+                saveChubTimelineCache();
             }
             
             // Scroll to the first new card so the user doesn't lose their place
@@ -1266,10 +1318,9 @@ function initChubView() {
     // Initialize NSFW toggle state from persisted preference
     updateNsfwToggleState();
     
-    // Start fetching popular tags in the background
-    if (!chubTagsLoaded && !chubTagsLoading) {
-        fetchChubPopularTags();
-    }
+    // Popular tags: use the weekly cache if there is one. The network fetch (8 large searches) waits
+    // until the tag dropdown is opened, so it no longer queues ahead of the grid on every visit.
+    loadCachedChubPopularTags();
     
     debugLog('ChubAI view initialized');
 }
@@ -1383,6 +1434,9 @@ function clearChubToken() {
     chubTimelineCharacters = [];
     chubTimelineLookup = new Map();
     chubFollowsNodeMap.clear();
+    chubMyFollowsList = null;
+    cancelChubTimelineProgressRender();
+    cacheClear('');
     if (chubViewMode === 'timeline') {
         switchChubViewMode('browse');
     }
@@ -1424,12 +1478,27 @@ export function openChubTokenModal() {
  * Fetch popular tags from ChubAI API by aggregating tags from top characters
  * Uses multiple requests to get a diverse set of tags from different character rankings
  */
+async function loadCachedChubPopularTags() {
+    if (chubTagsLoaded) return true;
+    const cached = await cacheGet('popularTags', TAGS_TTL_MS);
+    if (!Array.isArray(cached) || cached.length === 0 || chubTagsLoaded) return chubTagsLoaded;
+    // Keep any tags already gathered from browse results, then the cached popular list
+    chubPopularTags = [...new Set([...chubPopularTags, ...cached])];
+    chubTagsLoaded = true;
+    const dropdown = document.getElementById('chubTagsDropdown');
+    if (dropdown && !dropdown.classList.contains('hidden')) {
+        renderChubTagsDropdownList(document.getElementById('chubTagsSearchInput')?.value || '');
+    }
+    return true;
+}
+
 async function fetchChubPopularTags() {
     if (chubTagsLoading || chubTagsLoaded) return;
     
     chubTagsLoading = true;
     
     try {
+        if (await loadCachedChubPopularTags()) return;
         const headers = getChubHeaders(true);
         const PAGES_PER_SORT = 2;
         
@@ -1491,6 +1560,7 @@ async function fetchChubPopularTags() {
         if (sortedTags.length > 0) {
             chubPopularTags = sortedTags;
             chubTagsLoaded = true;
+            cacheSet('popularTags', sortedTags);
         }
         
         debugLog(`[ChubTags] Loaded ${chubPopularTags.length} unique tags from ${totalChars} characters`);
@@ -1737,7 +1807,12 @@ function renderChubTagsDropdownList(filter = '') {
     const container = document.getElementById('chubTagsList');
     if (!container) return;
     
-    if (chubTagsLoading) {
+    // Opening the dropdown is what fetches the full popular list (cached weekly); meanwhile show
+    // the tags already gathered from browse results
+    if (!chubTagsLoaded && !chubTagsLoading && chubPopularTags.length > 0) {
+        fetchChubPopularTags();
+    }
+    if (chubTagsLoading && chubPopularTags.length === 0) {
         container.innerHTML = '<div class="browse-tags-loading"><i class="fa-solid fa-spinner fa-spin"></i> Loading tags...</div>';
         return;
     }
@@ -2001,6 +2076,23 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
     }
 
     try {
+        // Reopen within the TTL: render the saved Following page, no requests. Refresh bypasses this.
+        if (isInitialLoad && !forceRefresh && chubTimelineCharacters.length === 0 && !chubTimelineCursor) {
+            const cached = await cacheGet(chubTimelineCacheKey(), TIMELINE_TTL_MS);
+            if (cached?.chars?.length && chubTimelineCharacters.length === 0) {
+                chubTimelineCharacters = cached.chars;
+                chubTimelineCursor = cached.cursor || null;
+                chubTimelineHasMore = !!cached.hasMore;
+                chubTimelinePage = cached.page || 1;
+                chubTimelineAuthorPage = cached.authorPage || 1;
+                chubTimelineAuthorHasMore = !!cached.authorHasMore;
+                debugLog('[ChubTimeline] Restored', chubTimelineCharacters.length, 'characters from cache');
+                renderChubTimeline();
+                chubBrowseView.updateLoadMoreVisibility('chubTimelineLoadMore', chubTimelineHasMore || chubTimelineAuthorHasMore, true);
+                return;
+            }
+        }
+
         // Use the dedicated timeline endpoint which returns updates from followed authors
         // This API uses cursor-based pagination, not page-based
         const params = new URLSearchParams();
@@ -2098,6 +2190,7 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         }
 
         debugLog('[ChubTimeline] Total characters:', chubTimelineCharacters.length);
+        if (!_appendRender && chubTimelineCharacters.length > 0) scheduleChubTimelineProgressRender();
         
         chubTimelineCursor = nextCursor;
         
@@ -2118,7 +2211,8 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         // 3. The oldest item is still recent (less than 14 days old)
         let shouldAutoLoad = false;
         const autoLoadTarget = 96;
-        const autoLoadPageLimit = 8;
+        // 2 pages up front (was 8): each page is a paced request, and Load More / scrolling continues the cursor
+        const autoLoadPageLimit = 2;
         if (nextCursor) {
             if (characterNodes.length === 0) {
                 shouldAutoLoad = true; // All filtered out
@@ -2139,6 +2233,7 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
             debugLog('[ChubTimeline] Auto-loading next page... (have', chubTimelineCharacters.length, 'chars so far)');
             chubTimelinePage++;
             await loadChubTimeline(false, true, _appendRender);
+            if (!_isAutoPage) saveChubTimelineCache();   // the recursion rendered; save once at the top level
             return;
         }
         
@@ -2146,9 +2241,10 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         // on any initial/forced load (not on auto-page recursion or Load More)
         if (isInitialLoad) {
             debugLog('[ChubTimeline] Supplementing with direct author fetches...');
-            await supplementTimelineWithAuthorFetches();
+            await supplementTimelineWithAuthorFetches(1, scheduleChubTimelineProgressRender);
         }
         
+        cancelChubTimelineProgressRender();
         if (chubTimelineCharacters.length === 0) {
             renderTimelineEmpty('empty');
         } else {
@@ -2157,8 +2253,10 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
         
         // Show/hide load more button (visible if timeline cursor OR author pages remain)
         chubBrowseView.updateLoadMoreVisibility('chubTimelineLoadMore', chubTimelineHasMore || chubTimelineAuthorHasMore, true);
+        if (!_isAutoPage) saveChubTimelineCache();
         
     } catch (e) {
+        cancelChubTimelineProgressRender();
         console.error('[ChubTimeline] Load error:', e);
         if (grid) {
             renderBrowseError(grid, {
@@ -2181,7 +2279,7 @@ async function loadChubTimeline(forceRefresh = false, _isAutoPage = false, _appe
  * page 2 fetches 25-48, etc. Sets chubTimelineAuthorHasMore if
  * any author returned a full page (indicating deeper content exists).
  */
-async function supplementTimelineWithAuthorFetches(page = 1) {
+async function supplementTimelineWithAuthorFetches(page = 1, onProgress = null) {
     try {
         const followedAuthors = await fetchMyFollowsList();
         if (!followedAuthors || followedAuthors.size === 0) {
@@ -2227,6 +2325,17 @@ async function supplementTimelineWithAuthorFetches(page = 1) {
                     const data = await response.json();
                     const nodes = data.nodes || data.data?.nodes || [];
                     if (nodes.length >= PAGE_SIZE) anyFullPage = true;
+                    // Merge as each creator returns, so the grid can update before the batch finishes
+                    let added = 0;
+                    for (const char of nodes) {
+                        const path = (char.fullPath || char.full_path || '').toLowerCase();
+                        if (path && !existingPaths.has(path)) {
+                            existingPaths.add(path);
+                            chubTimelineCharacters.push(char);
+                            added++;
+                        }
+                    }
+                    if (added && onProgress) onProgress();
                     return nodes;
                 } catch (e) {
                     debugLog(`[ChubTimeline] Error fetching from ${author}:`, e.message);
@@ -2234,17 +2343,7 @@ async function supplementTimelineWithAuthorFetches(page = 1) {
                 }
             });
             
-            const results = await Promise.all(promises);
-            
-            for (const authorChars of results) {
-                for (const char of authorChars) {
-                    const path = (char.fullPath || char.full_path || '').toLowerCase();
-                    if (path && !existingPaths.has(path)) {
-                        existingPaths.add(path);
-                        chubTimelineCharacters.push(char);
-                    }
-                }
-            }
+            await Promise.all(promises);
 
         }
         
@@ -2559,6 +2658,17 @@ async function fetchMyFollowsList(forceRefresh = false) {
     }
     
     if (!chubToken) return [];
+
+    if (!forceRefresh) {
+        const cached = await cacheGet(chubFollowsCacheKey(), FOLLOWS_TTL_MS);
+        if (cached?.users && chubToken) {
+            chubFollowsNodeMap.clear();
+            for (const [k, node] of cached.nodes || []) chubFollowsNodeMap.set(k, node);
+            chubMyFollowsList = new Set(cached.users);
+            debugLog('[ChubFollow] Follows list from cache:', chubMyFollowsList.size);
+            return chubMyFollowsList;
+        }
+    }
     
     try {
         // First get our own username from account
@@ -2634,6 +2744,7 @@ async function fetchMyFollowsList(forceRefresh = false) {
         }
         
         chubMyFollowsList = followedUsernames;
+        cacheSet(chubFollowsCacheKey(), { users: [...followedUsernames], nodes: [...chubFollowsNodeMap] });
         debugLog('[ChubFollow] Following', followedUsernames.size, 'users:', [...followedUsernames]);
         return followedUsernames;
         
@@ -2718,6 +2829,7 @@ async function toggleFollowAuthor() {
         chubIsFollowingCurrentAuthor = !chubIsFollowingCurrentAuthor;
         
         // Update the cached follows list
+        invalidateChubFollowCaches();
         if (chubMyFollowsList) {
             const authorLower = chubAuthorFilter.toLowerCase();
             if (chubIsFollowingCurrentAuthor) {
