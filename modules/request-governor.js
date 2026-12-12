@@ -16,6 +16,10 @@
 //   - automatic retry of idempotent requests (GET/HEAD) that were rate limited
 //   - adaptive slow-down: after a 429 the group runs at reduced concurrency and doubled spacing,
 //     and recovers step by step after a run of clean responses
+//   - block circuit breaker: a 403 with an HTML body (a WAF/"Blocked" page, not the site's JSON API
+//     error) means the host has blocked this IP. The group then stops sending for a long time
+//     (30 min, doubling up to 6 h if still blocked), persisted across reloads; requests fail fast
+//     with a synthetic 503 instead of adding to the load that caused the block
 //
 // Non-fetch loads (<img> tiles) can share the same budget via CLRequestGovernor.acquire(group).
 //
@@ -29,15 +33,15 @@
         chub: {
             label: 'ChubAI',
             hosts: ['chub.ai', 'characterhub.org'],
-            maxConcurrent: 3,
-            minIntervalMs: 250,       // ~4 request starts / second sustained
+            maxConcurrent: 2,
+            minIntervalMs: 1000,      // ~1 request start / second sustained (heavy use got this host to block us)
         },
         // Avatar/card PNG CDN: a separate, looser lane so image traffic doesn't starve the API lane
         chubCdn: {
             label: 'ChubAI images',
             hosts: ['charhub.io'],
-            maxConcurrent: 4,
-            minIntervalMs: 100,
+            maxConcurrent: 3,
+            minIntervalMs: 250,
         },
         botbooru: {
             label: 'Botbooru',
@@ -54,13 +58,31 @@
         maxBackoffMs: 60_000,         // cap on any single cooldown (a huge Retry-After must not park the UI)
         recoverAfter: 20,             // clean responses needed to step the slow-down back one level
         toastMinMs: 3000,             // only tell the user about cooldowns at least this long
+        blockThreshold: 2,            // consecutive HTML 403s that trip the breaker (1 right after a block ends)
+        blockCooldownMs: 30 * 60_000, // first block pause; doubles on each repeat
+        maxBlockCooldownMs: 6 * 3600_000,
     };
+    const BLOCK_KEY = 'cl-rate-limit-blocks';
 
     function loadOverrides() {
         try { return JSON.parse(localStorage.getItem('cl-rate-limits') || '{}') || {}; } catch { return {}; }
     }
 
+    function loadBlocks() {
+        try { return JSON.parse(localStorage.getItem(BLOCK_KEY) || '{}') || {}; } catch { return {}; }
+    }
+    function saveBlocks() {
+        const out = {};
+        for (const g of Object.values(groups)) {
+            if (g.blockCount > 0) out[g.id] = { until: g.blockedUntil, count: g.blockCount };
+        }
+        try {
+            Object.keys(out).length ? localStorage.setItem(BLOCK_KEY, JSON.stringify(out)) : localStorage.removeItem(BLOCK_KEY);
+        } catch { /* storage unavailable */ }
+    }
+
     const overrides = loadOverrides();
+    const savedBlocks = loadBlocks();
     const groups = {};
     for (const [id, def] of Object.entries(DEFAULTS)) {
         const cfg = { ...COMMON, ...def, ...(overrides[id] || {}) };
@@ -76,8 +98,12 @@
             consecutive429: 0,
             timer: 0,
             lastToastAt: 0,
-            stats: { requests: 0, throttled: 0, retried: 0 },
+            blockedUntil: +savedBlocks[id]?.until || 0,
+            blockCount: +savedBlocks[id]?.count || 0,   // >0: blocked, or blocked and not yet seen a clean response
+            blockStreak: 0,                              // consecutive HTML 403s
+            stats: { requests: 0, throttled: 0, retried: 0, blocked: 0, refused: 0 },
         };
+        groups[id].pausedUntil = groups[id].blockedUntil;   // a saved block also holds image slots
     }
 
     const nativeFetch = window.fetch.bind(window);
@@ -130,7 +156,7 @@
     }
 
     /** Wait for a slot in the group's budget. Resolves to a release() that MUST be called once. */
-    function acquire(g, signal, front = false) {
+    function acquire(g, signal, front = false, failFast = false) {
         return new Promise((resolve, reject) => {
             if (signal?.aborted) return reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
             let released = false;
@@ -140,7 +166,8 @@
                 g.active--;
                 pump(g);
             };
-            const job = { run: () => resolve(release), reject, signal };
+            // failFast jobs (fetches) resolve to null when the breaker trips while they wait
+            const job = { run: () => resolve(release), reject, signal, failFast, drop: () => resolve(null) };
             if (signal) {
                 job.onAbort = () => {
                     const i = g.queue.indexOf(job);
@@ -190,6 +217,58 @@
         }
     }
 
+    const isBlockedNow = g => g.blockedUntil > Date.now();
+
+    /** 403 + HTML body: a WAF/"Blocked" page rather than a JSON API error (private card, auth). */
+    const isBlockResponse = r => r.status === 403 && /text\/html/i.test(r.headers.get('content-type') || '');
+
+    function noteBlocked(g) {
+        g.stats.blocked++;
+        const threshold = g.blockCount > 0 ? 1 : g.cfg.blockThreshold;
+        if (++g.blockStreak < threshold || isBlockedNow(g)) return;
+        g.blockStreak = 0;
+        g.blockCount++;
+        const delay = Math.min(g.cfg.maxBlockCooldownMs, g.cfg.blockCooldownMs * Math.pow(2, g.blockCount - 1));
+        g.blockedUntil = Date.now() + delay;
+        g.penalty = 3;                  // come back at the slowest pace
+        g.cleanStreak = 0;
+        saveBlocks();
+        // Waiting fetches fail fast instead of going out the moment the pause ends
+        for (const job of g.queue.filter(j => j.failFast)) {
+            g.queue.splice(g.queue.indexOf(job), 1);
+            if (job.signal) job.signal.removeEventListener('abort', job.onAbort);
+            job.drop();
+        }
+        // Image slots (acquire API) wait out the pause
+        g.pausedUntil = Math.max(g.pausedUntil, g.blockedUntil);
+        const mins = Math.round(delay / 60_000);
+        console.warn(`[RateLimit] ${g.cfg.label} is blocking requests from this network (HTTP 403). Pausing all ${g.cfg.label} requests for ${mins} min.`);
+        window.dispatchEvent(new CustomEvent('cl-rate-limit', {
+            detail: { group: g.id, label: g.cfg.label, delayMs: delay, until: g.blockedUntil, blocked: true },
+        }));
+        g.lastToastAt = Date.now();
+        window.showToast?.(`${g.cfg.label} is blocking requests from this network. Paused ${g.cfg.label} requests for ${mins} min so the block can clear.`, 'error', 10000);
+    }
+
+    function noteUnblocked(g) {
+        g.blockStreak = 0;
+        if (g.blockCount > 0 && !isBlockedNow(g)) {
+            g.blockCount = 0;
+            g.blockedUntil = 0;
+            saveBlocks();
+        }
+    }
+
+    function refusedResponse(g) {
+        g.stats.refused++;
+        const secs = Math.ceil((g.blockedUntil - Date.now()) / 1000);
+        return new Response(JSON.stringify({ error: `${g.cfg.label} requests paused for ${Math.ceil(secs / 60)} min: the host is blocking this network` }), {
+            status: 503,
+            statusText: 'Paused by request governor',
+            headers: { 'content-type': 'application/json', 'retry-after': String(secs), 'x-cl-governor': 'blocked' },
+        });
+    }
+
     function announce(g, delay) {
         window.dispatchEvent(new CustomEvent('cl-rate-limit', {
             detail: { group: g.id, label: g.cfg.label, delayMs: delay, until: g.pausedUntil },
@@ -212,7 +291,10 @@
         const signal = init?.signal || (input instanceof Request ? input.signal : undefined);
 
         for (let attempt = 0; ; attempt++) {
-            const release = await acquire(g, signal, attempt > 0);
+            if (isBlockedNow(g)) return refusedResponse(g);
+            const release = await acquire(g, signal, attempt > 0, true);
+            if (!release) return refusedResponse(g);       // breaker tripped while queued
+            if (isBlockedNow(g)) { release(); return refusedResponse(g); }
             let resp;
             try {
                 g.stats.requests++;
@@ -221,6 +303,12 @@
                 release();
                 throw e;    // network/CORS errors pass through unchanged (fetchWithProxy relies on them)
             }
+            if (isBlockResponse(resp)) {
+                noteBlocked(g);
+                release();
+                return resp;                                // never retried
+            }
+            noteUnblocked(g);
             if (!isThrottleResponse(resp)) {
                 noteClean(g);
                 release();
@@ -271,6 +359,17 @@
             const g = groups[groupId];
             return g ? Math.max(0, g.pausedUntil - Date.now()) : 0;
         },
+        /** Lift a block pause by hand (e.g. after the host confirmed the block is lifted). */
+        clearBlock(groupId) {
+            const g = groups[groupId];
+            if (!g) return;
+            g.blockedUntil = 0;
+            g.blockCount = 0;
+            g.blockStreak = 0;
+            g.pausedUntil = Math.min(g.pausedUntil, Date.now());
+            saveBlocks();
+            pump(g);
+        },
         status() {
             return Object.fromEntries(Object.values(groups).map(g => [g.id, {
                 enabled: g.cfg.enabled,
@@ -280,6 +379,8 @@
                 minIntervalMs: effInterval(g),
                 slowDownLevel: g.penalty,
                 cooldownMs: Math.max(0, g.pausedUntil - Date.now()),
+                blockedMs: Math.max(0, g.blockedUntil - Date.now()),
+                blockCount: g.blockCount,
                 ...g.stats,
             }]));
         },
