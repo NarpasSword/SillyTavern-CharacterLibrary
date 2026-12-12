@@ -206,11 +206,14 @@ const bbUploaderFetchQueue = [];
 
 const BB_IMG_CONCURRENCY = 4;
 const BB_IMG_MAX_RETRIES = 3;
-const BB_IMG_DISPATCH_MS = 120; // min spacing between dispatches (~8/s sustained)
+const BB_IMG_DISPATCH_MS = 120; // fallback spacing when the request governor is absent
+// A run of image errors with no success between them is read as rate limiting
+// (an <img> can't see the status code), and slows the shared botbooru budget.
+const BB_IMG_ERROR_RUN_THROTTLE = 3;
 const bbImgQueue = [];
 let bbImgActive = 0;
 let bbImgLastDispatch = 0;
-let bbImgPumpTimer = 0;
+let bbImgErrorRun = 0;
 
 function bbEnqueueImage(img) {
     if (!img?.dataset?.src || img.dataset.failed || img.dataset.loadedOk || img.dataset.queued) return;
@@ -219,54 +222,76 @@ function bbEnqueueImage(img) {
     bbPumpImageQueue();
 }
 
+/**
+ * A slot in the shared botbooru budget (request-governor.js), so preview images, the API and the
+ * tag DB draw from ONE rate budget and all pause together on a 429. Falls back to local spacing.
+ */
+function bbImgAcquireSlot() {
+    const gov = window.CLRequestGovernor;
+    if (gov) return gov.acquire('botbooru');
+    const wait = Math.max(0, bbImgLastDispatch + BB_IMG_DISPATCH_MS - Date.now());
+    bbImgLastDispatch = Date.now() + wait;
+    return new Promise(r => setTimeout(() => r(() => {}), wait));
+}
+
 function bbPumpImageQueue() {
     while (bbImgActive < BB_IMG_CONCURRENCY && bbImgQueue.length > 0) {
-        const sinceLast = Date.now() - bbImgLastDispatch;
-        if (sinceLast < BB_IMG_DISPATCH_MS) {
-            if (!bbImgPumpTimer) {
-                bbImgPumpTimer = setTimeout(() => { bbImgPumpTimer = 0; bbPumpImageQueue(); }, BB_IMG_DISPATCH_MS - sinceLast);
-            }
-            return;
-        }
         const img = bbImgQueue.shift();
         delete img.dataset.queued;
         if (!img.isConnected || img.dataset.failed || img.dataset.loadedOk) continue;
-        const realSrc = img.dataset.src;
         bbImgActive++;
-        bbImgLastDispatch = Date.now();
-
-        let settled = false;
-        const settle = () => {
-            if (settled) return;
-            settled = true;
-            img.removeEventListener('load', onLoad);
-            img.removeEventListener('error', onError);
-            bbImgActive--;
-            bbPumpImageQueue();
-        };
-        const onLoad = () => {
-            img.dataset.loadedOk = '1';
-            settle();
-        };
-        const onError = () => {
-            const tries = (+img.dataset.retry || 0) + 1;
-            if (tries <= BB_IMG_MAX_RETRIES) {
-                img.dataset.retry = String(tries);
-                // Long backoff: short retries land inside the same rate window
-                setTimeout(() => { if (img.isConnected) bbEnqueueImage(img); }, 4000 * Math.pow(2, tries - 1));
-            } else {
-                img.dataset.failed = '1';
-                img.src = '/img/ai4.png';
-            }
-            settle();
-        };
-        img.addEventListener('load', onLoad);
-        img.addEventListener('error', onError);
-        const tries = +img.dataset.retry || 0;
-        // rr param dodges any cached error response on retries; BrowseView.loadImage
-        // keeps the container's loaded/load-failed class wiring consistent
-        BrowseView.loadImage(img, tries ? `${realSrc}&rr=${tries}` : realSrc);
+        bbImgAcquireSlot().then(release => bbDispatchImage(img, release));
     }
+}
+
+function bbDispatchImage(img, release) {
+    // The tile may have left the DOM while it waited for a slot
+    if (!img.isConnected || img.dataset.failed || img.dataset.loadedOk) {
+        release();
+        bbImgActive--;
+        bbPumpImageQueue();
+        return;
+    }
+    const realSrc = img.dataset.src;
+
+    let settled = false;
+    const settle = () => {
+        if (settled) return;
+        settled = true;
+        img.removeEventListener('load', onLoad);
+        img.removeEventListener('error', onError);
+        release();
+        bbImgActive--;
+        bbPumpImageQueue();
+    };
+    const onLoad = () => {
+        img.dataset.loadedOk = '1';
+        bbImgErrorRun = 0;
+        window.CLRequestGovernor?.reportOk('botbooru');
+        settle();
+    };
+    const onError = () => {
+        if (++bbImgErrorRun >= BB_IMG_ERROR_RUN_THROTTLE) {
+            bbImgErrorRun = 0;
+            window.CLRequestGovernor?.reportThrottle('botbooru');
+        }
+        const tries = (+img.dataset.retry || 0) + 1;
+        if (tries <= BB_IMG_MAX_RETRIES) {
+            img.dataset.retry = String(tries);
+            // Long backoff: short retries land inside the same rate window
+            setTimeout(() => { if (img.isConnected) bbEnqueueImage(img); }, 4000 * Math.pow(2, tries - 1));
+        } else {
+            img.dataset.failed = '1';
+            img.src = '/img/ai4.png';
+        }
+        settle();
+    };
+    img.addEventListener('load', onLoad);
+    img.addEventListener('error', onError);
+    const tries = +img.dataset.retry || 0;
+    // rr param dodges any cached error response on retries; BrowseView.loadImage
+    // keeps the container's loaded/load-failed class wiring consistent
+    BrowseView.loadImage(img, tries ? `${realSrc}&rr=${tries}` : realSrc);
 }
 
 let view; // module-scoped BrowseView instance reference (set once in constructor)
