@@ -989,6 +989,7 @@ function getProviderSource(char) {
 const PROVIDER_SOURCE_MAP = [
     ['chub', 'ChubAI'],
     ['chartavern', 'CharacterTavern'],
+    ['flax', 'Flax'],
     ['janitorai', 'JanitorAI'],
     ['jannyai', 'JannyAI'],
     ['pygmalion', 'Pygmalion'],

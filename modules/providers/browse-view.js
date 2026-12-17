@@ -11,6 +11,7 @@ import { fetchSaucepanCompanionsOfUser } from './saucepan/saucepan-api.js';
 import { fetchJanitoraiCharacters } from './janitorai/janitorai-api.js';
 import { meiliMultiSearch } from './janny/janny-api.js';
 import { searchCards, isCtSessionActive, getCtCharName } from './chartavern/chartavern-api.js';
+import { fetchCreatorCharacters as fetchFlaxCreatorCharacters, isFlaxSessionActive } from './flax/flax-api.js';
 
 // ── Shared In-Library lookup base ────────────────────────
 // byNameAndCreator + byNormalizedName are pure functions of the global character list, so
@@ -570,6 +571,40 @@ const CD_ADAPTERS = {
             const summaryArgs = {
                 mediaCharacters: cdHasMedia(result) ? [cdMediaEntry(result, { characterName: result.characterName, fileName: result.fileName })] : [],
             };
+            return { ok: true, avatarFileName: result.fileName, summaryArgs };
+        },
+    },
+    flax: {
+        async fetchAll(view) {
+            const username = view._cdRef?.username;
+            if (!username) return [];
+            const nsfw = CoreAPI.getSetting('flaxNsfw') === true && isFlaxSessionActive();
+            const results = [];
+            const seen = new Set();
+            const MAX_PAGES = 100;
+            for (let page = 1; page <= MAX_PAGES; page++) {
+                const data = await fetchFlaxCreatorCharacters(username, page, nsfw, CoreAPI.apiRequest);
+                for (const hit of data.characters) {
+                    if (!hit?.id || seen.has(hit.id)) continue;
+                    if (!nsfw && hit.isNSFW === 1) continue;
+                    seen.add(hit.id);
+                    results.push({
+                        key: hit.id,
+                        name: hit.name || 'Unknown',
+                        creator: hit.creatorInfo?.displayName || hit.creator || view._cdRef?.name || username,
+                        raw: hit,
+                    });
+                }
+                if (page >= (data.totalPages || 1) || data.characters.length === 0) break;
+            }
+            return results;
+        },
+        async importOne(view, card) {
+            const provider = CoreAPI.getProvider('flax');
+            if (!provider?.importCharacter) return { ok: false, error: 'Provider not available' };
+            const result = await provider.importCharacter(card.raw.id, card.raw, {});
+            if (!result.success) return { ok: false, error: result.error || 'Import failed' };
+            const summaryArgs = { mediaCharacters: cdHasMedia(result) ? [cdMediaEntry(result)] : [] };
             return { ok: true, avatarFileName: result.fileName, summaryArgs };
         },
     },

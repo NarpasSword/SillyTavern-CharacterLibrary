@@ -1,0 +1,36 @@
+/* Flax browse view - provider-specific tweaks on top of browse-shared.css */
+
+.browse-nsfw-badge.flax-mixed-badge {
+    background: linear-gradient(90deg, rgba(46, 160, 67, 0.85), rgba(220, 53, 69, 0.85));
+}
+
+.flax-listing-name {
+    font-size: 0.85em;
+    opacity: 0.75;
+    margin: 0;
+}
+
+.flax-tags-hint {
+    font-size: 11px;
+    opacity: 0.7;
+    padding: 8px 4px 2px;
+    line-height: 1.35;
+}
+
+.flax-script-note {
+    margin: 8px 0 12px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 0.85em;
+    background: var(--glass-bg, rgba(255, 255, 255, 0.05));
+    border: 1px solid var(--glass-border, rgba(255, 255, 255, 0.1));
+}
+
+#flaxAccountBtn.active {
+    color: var(--cl-success-bright, #4caf50);
+}
+
+#flaxCharTagsList .browse-tag-filter-item,
+#flaxTagsList .browse-tag-filter-item {
+    cursor: pointer;
+}

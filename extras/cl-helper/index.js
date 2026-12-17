@@ -933,6 +933,319 @@ function registerCharacterTavernRoutes(router) {
 }
 
 // =============================================================================
+// Flax: better-auth cookie session + API proxy
+// =============================================================================
+
+const FLAX_API_BASE = 'https://api.flax.chat';
+const FLAX_ORIGIN = 'https://flax.chat';
+const FLAX_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)';
+// better-auth names its cookies "<prefix>better-auth.<name>"; the __Secure- prefix is used on https.
+const FLAX_COOKIE_NAME_RE = /^(__Secure-|__Host-)?better-auth\.[A-Za-z0-9_.-]+$/;
+const FLAX_SESSION_COOKIE = '__Secure-better-auth.session_token';
+
+// In-memory session store (cookie jar survives until logout or server restart; the client
+// re-pushes its saved copy on boot).
+/** @type {Map<string, string>} cookie name -> value */
+const flaxCookies = new Map();
+let flaxSessionExpires = null;
+
+const FLAX_UUID = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+// API paths the proxy forwards, per method (read-only browsing plus the download counter).
+const FLAX_ALLOWED = {
+    GET: [
+        /^\/characters$/,
+        new RegExp(`^/characters/${FLAX_UUID}(/detail)?$`),
+        /^\/search$/,
+        /^\/search\/quick$/,
+        /^\/tags\/search$/,
+        new RegExp(`^/lorebooks/${FLAX_UUID}$`),
+        /^\/profile\/username\/[A-Za-z0-9_.-]{1,64}(\/detail)?$/,
+        /^\/collections\/(explore|search)$/,
+        new RegExp(`^/collections/${FLAX_UUID}(/characters)?$`),
+        /^\/profile$/,
+        /^\/api\/auth\/get-session$/,
+    ],
+    POST: [
+        new RegExp(`^/characters/${FLAX_UUID}/download$`),
+    ],
+};
+
+function flaxCookieHeader() {
+    return [...flaxCookies].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function flaxHasSession() {
+    return [...flaxCookies.keys()].some(k => k.endsWith('better-auth.session_token'));
+}
+
+/**
+ * Fold a response's Set-Cookie headers into the jar. better-auth refreshes the session
+ * cookie on use and deletes it (empty value / Max-Age=0) when the session is revoked.
+ * @param {Response} response
+ * @returns {boolean} true if the session cookie was deleted by the server
+ */
+function captureFlaxCookies(response) {
+    let deleted = false;
+    const list = typeof response.headers.getSetCookie === 'function'
+        ? response.headers.getSetCookie()
+        : (response.headers.get('set-cookie') ? [response.headers.get('set-cookie')] : []);
+    for (const raw of list) {
+        const [pair, ...attrs] = raw.split(';');
+        const eq = pair.indexOf('=');
+        if (eq <= 0) continue;
+        const name = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1).trim();
+        if (!FLAX_COOKIE_NAME_RE.test(name)) continue;
+        const attrText = attrs.join(';');
+        const isDeletion = !value || /max-age=0/i.test(attrText)
+            || /expires=thu, 01 jan 1970/i.test(attrText);
+        if (isDeletion) {
+            flaxCookies.delete(name);
+            if (name.endsWith('session_token')) { deleted = true; flaxSessionExpires = null; }
+            continue;
+        }
+        flaxCookies.set(name, value);
+        if (name.endsWith('session_token')) {
+            const exp = attrText.match(/expires=([^;]+)/i);
+            const maxAge = attrText.match(/max-age=(\d+)/i);
+            if (maxAge) flaxSessionExpires = Date.now() + Number(maxAge[1]) * 1000;
+            else if (exp && !Number.isNaN(Date.parse(exp[1]))) flaxSessionExpires = Date.parse(exp[1]);
+        }
+    }
+    return deleted;
+}
+
+/**
+ * Parse a pasted cookie: a full DevTools "Cookie" header, "name=value" pairs, or a bare
+ * session_token value. Keeps only better-auth cookies.
+ * @param {string} input
+ * @returns {Map<string,string>|null}
+ */
+function parseFlaxCookieInput(input) {
+    const out = new Map();
+    const text = input.trim().replace(/^cookie:\s*/i, '');
+    if (!text.includes('=') || /^[^=;\s]+={0,2}$/.test(text) && !text.includes('better-auth')) {
+        // Bare value (base64-ish values may end in '='); the server reads whichever name it uses.
+        if (/[;\s]/.test(text)) return null;
+        out.set(FLAX_SESSION_COOKIE, text);
+        out.set('better-auth.session_token', text);
+        return out;
+    }
+    for (const part of text.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq <= 0) continue;
+        const name = part.slice(0, eq).trim();
+        const value = part.slice(eq + 1).trim();
+        if (FLAX_COOKIE_NAME_RE.test(name) && value) out.set(name, value);
+    }
+    return [...out.keys()].some(k => k.endsWith('session_token')) ? out : null;
+}
+
+function flaxHeaders(extra = {}) {
+    const headers = {
+        'User-Agent': FLAX_UA,
+        'Accept': 'application/json',
+        'Origin': FLAX_ORIGIN,
+        'Referer': FLAX_ORIGIN + '/',
+        ...extra,
+    };
+    if (flaxCookies.size) headers['Cookie'] = flaxCookieHeader();
+    return headers;
+}
+
+/**
+ * Ask Flax who the stored cookie belongs to.
+ * @returns {Promise<{valid:boolean, definitive?:boolean, transient?:boolean, reason?:string, user?:object, nsfwEnabled?:boolean|null}>}
+ */
+async function validateFlaxSession() {
+    if (!flaxHasSession()) return { valid: false, transient: true, reason: 'no session stored' };
+    let resp;
+    try {
+        resp = await fetch(`${FLAX_API_BASE}/api/auth/get-session`, { headers: flaxHeaders() });
+    } catch (err) {
+        return { valid: false, transient: true, reason: err.message };
+    }
+    const deleted = captureFlaxCookies(resp);
+    if (resp.status >= 500 || resp.status === 429) {
+        return { valid: false, transient: true, reason: `HTTP ${resp.status}` };
+    }
+    let data = null;
+    try { data = await resp.json(); } catch { /* null body = no session */ }
+    if (!resp.ok || !data?.user || deleted) {
+        flaxCookies.clear();
+        flaxSessionExpires = null;
+        return { valid: false, definitive: true, reason: 'Session rejected or expired' };
+    }
+    if (data.session?.expiresAt && !Number.isNaN(Date.parse(data.session.expiresAt))) {
+        flaxSessionExpires = Date.parse(data.session.expiresAt);
+    }
+
+    // NSFW visibility is an account setting on Flax; read it best-effort from the profile.
+    let nsfwEnabled = null;
+    try {
+        const p = await fetch(`${FLAX_API_BASE}/profile`, { headers: flaxHeaders() });
+        captureFlaxCookies(p);
+        if (p.ok) {
+            const prof = await p.json();
+            const found = [prof, prof?.profile, prof?.settings, prof?.profile?.settings]
+                .find(o => o && typeof o.nsfwEnabled === 'boolean');
+            if (found) nsfwEnabled = found.nsfwEnabled;
+        }
+    } catch { /* optional */ }
+
+    const u = data.user;
+    return {
+        valid: true,
+        user: { id: u.id, name: u.name || null, username: u.username || u.displayUsername || null },
+        nsfwEnabled,
+        expires: flaxSessionExpires,
+    };
+}
+
+function registerFlaxRoutes(router) {
+    /**
+     * POST /flax-login  Body: { email, password }
+     * Signs in with better-auth server-side (the session cookie is httpOnly on a foreign
+     * domain, so the browser could never read it) and keeps the cookie in the jar.
+     * Returns the cookie string so the client can persist and re-push it after restarts.
+     */
+    router.post('/flax-login', async (req, res) => {
+        const { email, password } = req.body ?? {};
+        if (!email || !password || typeof email !== 'string' || typeof password !== 'string'
+            || email.length > 320 || password.length > 512) {
+            return res.status(400).json({ ok: false, error: 'email and password are required' });
+        }
+        try {
+            const response = await fetch(`${FLAX_API_BASE}/api/auth/sign-in/email`, {
+                method: 'POST',
+                headers: {
+                    'User-Agent': FLAX_UA,
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                    'Origin': FLAX_ORIGIN,
+                    'Referer': FLAX_ORIGIN + '/',
+                },
+                body: JSON.stringify({ email, password, rememberMe: true }),
+            });
+            let data = null;
+            try { data = await response.json(); } catch { /* non-JSON */ }
+            if (!response.ok) {
+                return res.status(response.status === 401 ? 401 : 502).json({
+                    ok: false,
+                    code: data?.code || null,
+                    error: data?.message || `Flax login failed (HTTP ${response.status})`,
+                });
+            }
+            flaxCookies.clear();
+            flaxSessionExpires = null;
+            captureFlaxCookies(response);
+            if (!flaxHasSession()) {
+                return res.status(502).json({ ok: false, error: 'Flax accepted the login but sent no session cookie' });
+            }
+            console.log('[cl-helper] Flax login ok');
+            const check = await validateFlaxSession();
+            res.json({
+                ok: true,
+                cookie: flaxCookieHeader(),
+                user: check.user || { name: data?.user?.name || null },
+                nsfwEnabled: check.nsfwEnabled ?? null,
+                expires: flaxSessionExpires,
+            });
+        } catch (err) {
+            console.error('[cl-helper] Flax login error:', err.message);
+            res.status(502).json({ ok: false, error: 'Failed to reach Flax' });
+        }
+    });
+
+    /** POST /flax-set-cookie  Body: { cookie } (DevTools cookie string or bare session_token value) */
+    router.post('/flax-set-cookie', (req, res) => {
+        const { cookie } = req.body ?? {};
+        if (!cookie || typeof cookie !== 'string' || cookie.length > 8192) {
+            return res.status(400).json({ ok: false, error: 'cookie string is required' });
+        }
+        const parsed = parseFlaxCookieInput(cookie);
+        if (!parsed) {
+            return res.status(400).json({ ok: false, error: 'No better-auth session cookie found. Paste the better-auth.session_token cookie (name=value) or its value.' });
+        }
+        flaxCookies.clear();
+        for (const [k, v] of parsed) flaxCookies.set(k, v);
+        flaxSessionExpires = null;
+        res.json({ ok: true });
+    });
+
+    /** GET /flax-validate  Checks the stored cookie against Flax; returns the (possibly refreshed) cookie. */
+    router.get('/flax-validate', async (_req, res) => {
+        const result = await validateFlaxSession();
+        if (result.valid) result.cookie = flaxCookieHeader();
+        res.json(result);
+    });
+
+    /** GET /flax-session  Stored-state read only; makes no Flax request. */
+    router.get('/flax-session', (_req, res) => {
+        res.json({ active: flaxHasSession(), expires: flaxSessionExpires });
+    });
+
+    /** POST /flax-logout  Revokes the session on Flax (best-effort) and clears the jar. */
+    router.post('/flax-logout', async (_req, res) => {
+        if (flaxHasSession()) {
+            try {
+                await fetch(`${FLAX_API_BASE}/api/auth/sign-out`, {
+                    method: 'POST',
+                    headers: flaxHeaders({ 'Content-Type': 'application/json' }),
+                    body: '{}',
+                });
+            } catch { /* best-effort */ }
+        }
+        flaxCookies.clear();
+        flaxSessionExpires = null;
+        console.log('[cl-helper] Flax session cleared');
+        res.json({ ok: true });
+    });
+
+    /**
+     * GET|POST /flax-proxy/*
+     * Path-allowlisted proxy to api.flax.chat carrying the stored session cookie (if any).
+     * Also used anonymously: it avoids ST /proxy/'s zstd pass-through problem.
+     */
+    const handleFlaxProxy = async (req, res) => {
+        const targetPath = '/' + (req.params[0] || '');
+        const normalizedPath = new URL(targetPath, FLAX_API_BASE).pathname;
+        const allowed = FLAX_ALLOWED[req.method] || [];
+        if (!allowed.some(re => re.test(normalizedPath))) {
+            console.warn(`[cl-helper] Flax proxy blocked: ${req.method} ${normalizedPath}`);
+            return res.status(403).json({ error: 'Proxy path not allowed' });
+        }
+        const targetUrl = new URL(normalizedPath, FLAX_API_BASE);
+        targetUrl.search = new URL(req.url, 'http://localhost').search;
+        if (targetUrl.hostname !== 'api.flax.chat') {
+            return res.status(403).json({ error: 'Proxy target must be api.flax.chat' });
+        }
+        try {
+            const isPost = req.method === 'POST';
+            const response = await fetch(targetUrl.toString(), {
+                method: req.method,
+                headers: flaxHeaders(isPost ? { 'Content-Type': 'application/json' } : {}),
+                body: isPost ? '{}' : undefined,
+                redirect: 'follow',
+            });
+            captureFlaxCookies(response);
+            res.status(response.status);
+            const contentType = response.headers.get('content-type') || 'application/json';
+            res.set('Content-Type', contentType);
+            const retryAfter = response.headers.get('retry-after');
+            if (retryAfter) res.set('Retry-After', retryAfter);
+            if (response.status === 204) return res.end();
+            res.send(Buffer.from(await response.arrayBuffer()));
+        } catch (err) {
+            console.error('[cl-helper] Flax proxy error:', err.message);
+            res.status(502).json({ error: 'Failed to reach Flax' });
+        }
+    };
+    router.get('/flax-proxy/*', handleFlaxProxy);
+    router.post('/flax-proxy/*', handleFlaxProxy);
+}
+
+// =============================================================================
 // DataCat: token session + extraction + read-only API proxy
 // =============================================================================
 
@@ -4511,6 +4824,7 @@ export async function init(router) {
     registerPygmalionRoutes(router);
     registerBotbooruRoutes(router);
     registerCharacterTavernRoutes(router);
+    registerFlaxRoutes(router);
     registerDataCatRoutes(router);
     registerImgchestRoutes(router);
     registerCivitaiRoutes(router);

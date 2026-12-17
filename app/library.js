@@ -564,6 +564,9 @@ const DEFAULT_SETTINGS = {
     botbooruUseTagWeights: false,
     ctCookie: null,
     ctAutoKeepAlive: true,
+    flaxCookie: null,
+    flaxEmail: null,
+    flaxTrackDownloads: true,
     civitaiApiKey: null,
     pixivCookie: null,
 
@@ -573,6 +576,7 @@ const DEFAULT_SETTINGS = {
     pygmalionNsfw: false,
     wyvernNsfw: false,
     ctNsfw: false,
+    flaxNsfw: false,
     datacatNsfw: false,
     saucepanNsfw: false,
     saucepanHideExtreme: false,
@@ -1921,6 +1925,12 @@ function setupSettingsModal() {
     const ctCookieInput = document.getElementById('settingsCtCookie');
     const ctPluginBanner = document.getElementById('ctPluginBanner');
     const ctSettingsFields = document.getElementById('ctSettingsFields');
+    const flaxPluginBanner = document.getElementById('flaxPluginBanner');
+    const flaxSettingsFields = document.getElementById('flaxSettingsFields');
+    const flaxEmailInput = document.getElementById('settingsFlaxEmail');
+    const flaxPasswordInput = document.getElementById('settingsFlaxPassword');
+    const flaxCookieInput = document.getElementById('settingsFlaxCookie');
+    const flaxTrackDownloadsCheckbox = document.getElementById('settingsFlaxTrackDownloads');
     const ctAutoKeepAliveCheckbox = document.getElementById('settingsCtAutoKeepAlive');
     const wyvernEmailInput = document.getElementById('settingsWyvernEmail');
     const wyvernPasswordInput = document.getElementById('settingsWyvernPassword');
@@ -2455,6 +2465,7 @@ function setupSettingsModal() {
         { id: 'janny', inputId: 'jannyExcludeTagsInput', pillsId: 'jannyExcludeTagsPills' },
         { id: 'pygmalion', inputId: 'pygmalionExcludeTagsInput', pillsId: 'pygmalionExcludeTagsPills' },
         { id: 'chartavern', inputId: 'ctExcludeTagsInput', pillsId: 'ctExcludeTagsPills' },
+        { id: 'flax', inputId: 'flaxExcludeTagsInput', pillsId: 'flaxExcludeTagsPills' },
         { id: 'wyvern', inputId: 'wyvernExcludeTagsInput', pillsId: 'wyvernExcludeTagsPills' },
         { id: 'datacat', inputId: 'datacatExcludeTagsInput', pillsId: 'datacatExcludeTagsPills' },
         { id: 'saucepan', inputId: 'saucepanExcludeTagsInput', pillsId: 'saucepanExcludeTagsPills' },
@@ -2525,6 +2536,11 @@ function setupSettingsModal() {
         if (ctCookieInput) ctCookieInput.value = getSetting('ctCookie') || '';
         if (ctAutoKeepAliveCheckbox) ctAutoKeepAliveCheckbox.checked = getSetting('ctAutoKeepAlive') !== false;
         renderCtSessionTimer();
+        if (flaxEmailInput) flaxEmailInput.value = getSetting('flaxEmail') || '';
+        if (flaxPasswordInput) flaxPasswordInput.value = '';
+        if (flaxCookieInput) flaxCookieInput.value = getSetting('flaxCookie') || '';
+        if (flaxTrackDownloadsCheckbox) flaxTrackDownloadsCheckbox.checked = getSetting('flaxTrackDownloads') !== false;
+        renderFlaxLoginState();
         if (wyvernEmailInput) wyvernEmailInput.value = getSetting('wyvernEmail') || '';
         if (wyvernPasswordInput) wyvernPasswordInput.value = getSetting('wyvernPassword') || '';
         if (wyvernRememberCredsCheckbox) wyvernRememberCredsCheckbox.checked = getSetting('wyvernRememberCredentials') || false;
@@ -2951,6 +2967,7 @@ function setupSettingsModal() {
             pygmalionPluginBanner, pygmalionSettingsFields,
             botbooruPluginBanner, botbooruSettingsFields,
             ctPluginBanner, ctSettingsFields,
+            flaxPluginBanner, flaxSettingsFields,
             datacatPluginBanner, datacatSettingsFields,
             saucepanPluginBanner, saucepanSettingsFields,
             gridThumbsClHelperBanner, settingsGridThumbClHelperFields,
@@ -3544,6 +3561,9 @@ function setupSettingsModal() {
             botbooruPassword: botbooruPasswordInput ? (botbooruPasswordInput.value || null) : null,
             ctCookie: ctCookieInput ? (ctCookieInput.value?.trim() || null) : null,
             ctAutoKeepAlive: ctAutoKeepAliveCheckbox ? ctAutoKeepAliveCheckbox.checked : true,
+            flaxEmail: flaxEmailInput ? (flaxEmailInput.value.trim() || null) : getSetting('flaxEmail'),
+            flaxCookie: flaxCookieInput ? (flaxCookieInput.value?.trim() || null) : getSetting('flaxCookie'),
+            flaxTrackDownloads: flaxTrackDownloadsCheckbox ? flaxTrackDownloadsCheckbox.checked : true,
             wyvernEmail: wyvernEmailInput ? (wyvernEmailInput.value || null) : null,
             wyvernPassword: wyvernPasswordInput ? (wyvernPasswordInput.value || null) : null,
             wyvernRememberCredentials: wyvernRememberCredsCheckbox ? wyvernRememberCredsCheckbox.checked : false,
@@ -3848,6 +3868,8 @@ function setupSettingsModal() {
             datacatJanitoraiRefreshToken: getSetting('datacatJanitoraiRefreshToken') || null,
             saucepanToken: getSetting('saucepanToken') || null,
             ctCookie: getSetting('ctCookie') || null,
+            flaxCookie: getSetting('flaxCookie') || null,
+            flaxEmail: getSetting('flaxEmail') || null,
             janitoraiToken: getSetting('janitoraiToken') || null,
             janitoraiRefreshToken: getSetting('janitoraiRefreshToken') || null,
             janitoraiEmail: getSetting('janitoraiEmail') || null,
@@ -3964,6 +3986,131 @@ function setupSettingsModal() {
                     validateCtCookieBtn.innerHTML = originalHtml;
                 }, 3000);
             }
+        };
+    }
+
+    // Login / session - Flax (cl-helper keeps the better-auth cookie server-side)
+    function renderFlaxLoginState(info = null) {
+        const el = document.getElementById('flaxLoginState');
+        if (!el) return;
+        const logoutBtn = document.getElementById('logoutFlaxBtn');
+        const show = (active, who, expires) => {
+            if (logoutBtn) logoutBtn.style.display = active ? '' : 'none';
+            if (!active) {
+                el.innerHTML = getSetting('flaxCookie')
+                    ? '<i class="fa-solid fa-circle-question"></i> Session saved; validate to check it'
+                    : '<i class="fa-solid fa-circle"></i> Not logged in (SFW browsing only)';
+                return;
+            }
+            const exp = expires ? ` - expires ${new Date(expires).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : '';
+            el.innerHTML = `<i class="fa-solid fa-circle-check" style="color:var(--cl-success-bright);"></i> Logged in${who ? ` as ${escapeHtml(who)}` : ''}${exp}`;
+        };
+        if (info) { show(info.valid ?? info.active, info.user?.username || info.user?.name, info.expires); return; }
+        if (!window.flaxSessionInfo) { show(false); return; }
+        window.flaxSessionInfo().then(i => show(i.active, null, i.expires)).catch(() => show(false));
+    }
+
+    const toggleFlaxPasswordBtn = document.getElementById('toggleFlaxPasswordVisibility');
+    if (toggleFlaxPasswordBtn && flaxPasswordInput) {
+        toggleFlaxPasswordBtn.onclick = () => {
+            const isPassword = flaxPasswordInput.type === 'password';
+            flaxPasswordInput.type = isPassword ? 'text' : 'password';
+            toggleFlaxPasswordBtn.innerHTML = `<i class="fa-solid fa-eye${isPassword ? '-slash' : ''}"></i>`;
+        };
+    }
+    const toggleFlaxCookieBtn = document.getElementById('toggleFlaxCookieVisibility');
+    if (toggleFlaxCookieBtn && flaxCookieInput) {
+        toggleFlaxCookieBtn.onclick = () => {
+            const revealed = flaxCookieInput.classList.toggle('revealed');
+            toggleFlaxCookieBtn.innerHTML = `<i class="fa-solid fa-eye${revealed ? '-slash' : ''}"></i>`;
+        };
+    }
+
+    async function runFlaxButton(btn, action) {
+        btn.classList.remove('success', 'error');
+        const originalHtml = btn.innerHTML;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+        btn.disabled = true;
+        try {
+            const ok = await action();
+            btn.classList.add(ok ? 'success' : 'error');
+            btn.innerHTML = ok ? '<i class="fa-solid fa-check-double"></i>' : '<i class="fa-solid fa-times"></i>';
+        } catch (err) {
+            showToast(`Flax: ${err.message}`, 'error');
+            btn.classList.add('error');
+            btn.innerHTML = '<i class="fa-solid fa-exclamation"></i>';
+        } finally {
+            btn.disabled = false;
+            setTimeout(() => {
+                btn.classList.remove('success', 'error');
+                btn.innerHTML = originalHtml;
+            }, 3000);
+        }
+    }
+
+    const loginFlaxBtn = document.getElementById('loginFlaxBtn');
+    if (loginFlaxBtn && flaxEmailInput && flaxPasswordInput) {
+        loginFlaxBtn.onclick = (e) => {
+            e.preventDefault();
+            runFlaxButton(loginFlaxBtn, async () => {
+                const email = flaxEmailInput.value.trim();
+                const password = flaxPasswordInput.value;
+                if (!email || !password) {
+                    showToast('Enter your Flax email and password', 'warning');
+                    return false;
+                }
+                if (!(await ensureFeatureClHelper('flax', 'login'))) return false;
+                if (!window.flaxLogin) throw new Error('Flax module not ready');
+                const result = await window.flaxLogin(email, password);
+                if (!result.ok) {
+                    showToast(result.code === 'INVALID_EMAIL_OR_PASSWORD' ? 'Invalid email or password' : `Login failed: ${result.error || 'unknown error'}`, 'error');
+                    return false;
+                }
+                flaxPasswordInput.value = '';
+                setSetting('flaxEmail', email);
+                if (flaxCookieInput) flaxCookieInput.value = getSetting('flaxCookie') || '';
+                renderFlaxLoginState({ valid: true, user: result.user, expires: result.expires });
+                if (result.nsfwEnabled === false) {
+                    showToast('Logged in, but NSFW is turned off in your Flax account settings.', 'warning', 6000);
+                } else {
+                    showToast('Logged in to Flax', 'success');
+                }
+                return true;
+            });
+        };
+    }
+
+    const validateFlaxCookieBtn = document.getElementById('validateFlaxCookieBtn');
+    if (validateFlaxCookieBtn && flaxCookieInput) {
+        validateFlaxCookieBtn.onclick = (e) => {
+            e.preventDefault();
+            runFlaxButton(validateFlaxCookieBtn, async () => {
+                if (!(await ensureFeatureClHelper('flax', 'login'))) return false;
+                if (!window.flaxValidateSession) throw new Error('Flax module not ready');
+                const typed = flaxCookieInput.value.trim();
+                const result = await window.flaxValidateSession(typed && typed !== getSetting('flaxCookie') ? typed : (typed || null));
+                renderFlaxLoginState(result);
+                if (!result.valid) {
+                    showToast(`Flax session invalid: ${result.reason || 'unknown error'}`, 'error');
+                    return false;
+                }
+                flaxCookieInput.value = getSetting('flaxCookie') || typed;
+                showToast(result.nsfwEnabled === false
+                    ? 'Session valid, but NSFW is turned off in your Flax account settings.'
+                    : 'Flax session valid', result.nsfwEnabled === false ? 'warning' : 'success');
+                return true;
+            });
+        };
+    }
+
+    const logoutFlaxBtn = document.getElementById('logoutFlaxBtn');
+    if (logoutFlaxBtn) {
+        logoutFlaxBtn.onclick = async (e) => {
+            e.preventDefault();
+            await window.flaxLogout?.();
+            if (flaxCookieInput) flaxCookieInput.value = '';
+            renderFlaxLoginState({ valid: false });
+            showToast('Logged out of Flax', 'info');
         };
     }
 
@@ -16093,6 +16240,7 @@ const ADV_FILTER_PROVIDERS = [
     { value: 'janitorai', label: 'JanitorAI' },
     { value: 'jannyai', label: 'JanitorAI (via JannyAI)' },
     { value: 'chartavern', label: 'CharacterTavern' },
+    { value: 'flax', label: 'Flax' },
     { value: 'pygmalion', label: 'Pygmalion' },
     { value: 'wyvern', label: 'Wyvern' },
     { value: 'datacat', label: 'DataCat' },
@@ -16662,7 +16810,7 @@ function performSearch() {
     // ========================================================================
     
     // favorite before fav: alternation is first-match, so a token that prefixes another must come second.
-    const prefixPattern = /(?:^|\s)((?:creator|version|gallery|uid|favorite|fav|linked|chub|janitorai|jai|janny|charactertavern|ct|pygmalion|wyvern|datacat|dc|saucepan|botbooru|bb|playlist):(?:[^\s]+))/gi;
+    const prefixPattern = /(?:^|\s)((?:creator|version|gallery|uid|favorite|fav|linked|chub|janitorai|jai|janny|charactertavern|ct|pygmalion|wyvern|datacat|dc|saucepan|botbooru|bb|flax|playlist):(?:[^\s]+))/gi;
     
     let creatorFilter = null;
     let versionFilter = null;
@@ -16699,7 +16847,7 @@ function performSearch() {
             favoriteFilter = value;
             filterFavoriteYes = value === 'yes' || value === 'true';
             filterFavoriteNo = value === 'no' || value === 'false';
-        } else if (['linked', 'chub', 'janitorai', 'jai', 'janny', 'charactertavern', 'ct', 'pygmalion', 'wyvern', 'datacat', 'dc', 'saucepan', 'botbooru', 'bb'].includes(prefix)) {
+        } else if (['linked', 'chub', 'janitorai', 'jai', 'janny', 'charactertavern', 'ct', 'pygmalion', 'wyvern', 'datacat', 'dc', 'saucepan', 'botbooru', 'bb', 'flax'].includes(prefix)) {
             linkFilterPrefix = prefix;
             linkFilterWantLinked = value === 'yes' || value === 'true' || value === 'linked';
         } else if (prefix === 'playlist') {
@@ -16775,6 +16923,7 @@ function performSearch() {
                     : (linkFilterPrefix === 'janitorai' || linkFilterPrefix === 'jai') ? 'janitorai'
                     : linkFilterPrefix === 'janny' ? 'jannyai'
                     : (linkFilterPrefix === 'charactertavern' || linkFilterPrefix === 'ct') ? 'chartavern'
+                    : linkFilterPrefix === 'flax' ? 'flax'
                     : linkFilterPrefix === 'pygmalion' ? 'pygmalion'
                     : linkFilterPrefix === 'wyvern' ? 'wyvern'
                     : (linkFilterPrefix === 'datacat' || linkFilterPrefix === 'dc') ? 'datacat'
@@ -17995,7 +18144,7 @@ function getCharacterBookFromEditor() {
 // Utility Functions
 // ==============================================
 
-const PROVIDER_EXT_KEYS = ['chub', 'janitorai', 'jannyai', 'pygmalion', 'wyvern', 'chartavern', 'datacat', 'saucepan', 'botbooru'];
+const PROVIDER_EXT_KEYS = ['chub', 'janitorai', 'jannyai', 'pygmalion', 'wyvern', 'chartavern', 'datacat', 'saucepan', 'botbooru', 'flax'];
 
 function getListingNameFromExtensions(char) {
     const ext = char?.data?.extensions;

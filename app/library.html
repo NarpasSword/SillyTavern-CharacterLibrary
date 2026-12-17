@@ -1430,6 +1430,10 @@ https://jannyai.com/characters/uuid_slug
                                     <span>Filter by Botbooru link status</span>
                                 </div>
                                 <div class="info-code-item">
+                                    <code>flax:yes</code> / <code>flax:no</code>
+                                    <span>Filter by Flax link status</span>
+                                </div>
+                                <div class="info-code-item">
                                     <code>janitorai:yes</code> / <code>jai:no</code>
                                     <span>Filter by JanitorAI link status</span>
                                 </div>
@@ -1597,6 +1601,16 @@ https://jannyai.com/characters/uuid_slug
                             <p><strong>Extraction:</strong> When a character only exists on JanitorAI and hasn't been indexed by DataCat yet, the Import button changes to <strong>Extract</strong>. This sends a request to DataCat's cloud service, which visits the JanitorAI page and retrieves the full character definition. You can also paste a JanitorAI URL directly into the search bar to look up and extract specific characters.</p>
                             <p class="info-tip"><i class="fa-solid fa-lightbulb"></i> DataCat requires the cl-helper server plugin. Install it from Settings → Online → DataCat.</p>
                             <p class="info-tip"><i class="fa-solid fa-arrows-rotate"></i> <strong>Re-extract on update checks:</strong> Toggle in Settings → Online → DataCat to force DataCat to pull fresh data from JanitorAI before each update check. Slower, but avoids comparisons against stale cached data on DataCat's side.</p>
+                        </div>
+                        <div class="info-section">
+                            <h4><i class="fa-solid fa-wheat-awn"></i> Flax</h4>
+                            <p>Flax (flax.chat) is a character and lorebook site. SFW browsing and importing works without an account; logging in (Settings → Online → Flax, or the key button in the browse toolbar) adds NSFW characters, provided NSFW is enabled in your flax.chat account settings. Login needs the cl-helper plugin.</p>
+                            <ul>
+                                <li><strong>Full cards:</strong> imports include the character's embedded lorebooks (merged into one book when there are several) and regex scripts, built the same way flax.chat's own download does</li>
+                                <li><strong>SFW/NSFW cards:</strong> Flax cards marked SFW/NSFW carry both versions. With the NSFW toggle on you get the NSFW version; with it off, the SFW version (NSFW-only greetings and lorebook entries are left out)</li>
+                                <li><strong>Creators:</strong> clicking a creator lists all of their characters, and works with Creator Downloads</li>
+                                <li><strong>Logic scripts:</strong> Flax-only logic scripts are kept in the card under <code>extensions.flax_logic_script</code> but SillyTavern cannot run them</li>
+                            </ul>
                         </div>
                         <div class="info-section">
                             <h4><i class="fa-solid fa-robot"></i> Botbooru</h4>
@@ -2828,6 +2842,81 @@ https://jannyai.com/characters/uuid_slug
                                             <input type="text" class="glass-input provider-exclude-tags-input" id="ctExcludeTagsInput" placeholder="Type a tag and press Enter" autocomplete="off">
                                         </div>
                                         <span class="settings-hint">Tags entered here are always excluded from CharacterTavern browse results.</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </details>
+
+                        <!-- Flax provider settings -->
+                        <details class="settings-provider-section" id="settingsFlaxSection">
+                            <summary>
+                                <i class="fa-solid fa-wheat-awn provider-icon"></i> Flax
+                                <i class="fa-solid fa-chevron-right provider-chevron"></i>
+                            </summary>
+                            <div class="settings-provider-body">
+                                <div class="cl-helper-banner cl-hidden" id="flaxPluginBanner">
+                                    <i class="fa-solid fa-puzzle-piece"></i>
+                                    <div>
+                                        <strong>cl-helper plugin required</strong>
+                                        <span>Flax login needs the cl-helper server plugin (1.13.0+) to hold the session cookie. SFW browsing works without it. <a href="#" class="cl-goto-info">Open cl-helper status &rarr;</a></span>
+                                    </div>
+                                </div>
+                                <div class="settings-group" id="flaxSettingsFields">
+                                    <div class="settings-group-title"><i class="fa-solid fa-sign-in-alt"></i> Login</div>
+                                    <div class="settings-row">
+                                        <label for="settingsFlaxEmail">Email:</label>
+                                        <div class="settings-input-group">
+                                            <input type="email" id="settingsFlaxEmail" placeholder="your-email@example.com" autocomplete="username">
+                                        </div>
+                                    </div>
+                                    <div class="settings-row">
+                                        <label for="settingsFlaxPassword">Password:</label>
+                                        <div class="settings-input-group">
+                                            <input type="password" id="settingsFlaxPassword" placeholder="Your Flax password (not stored)" autocomplete="current-password">
+                                            <button id="toggleFlaxPasswordVisibility" class="glass-btn icon-only" title="Show/Hide">
+                                                <i class="fa-solid fa-eye"></i>
+                                            </button>
+                                            <button id="loginFlaxBtn" class="settings-verify-btn" title="Log in to Flax">
+                                                <i class="fa-solid fa-right-to-bracket"></i>
+                                            </button>
+                                        </div>
+                                        <span class="settings-hint">The password is sent to Flax once, through your SillyTavern server, and is never saved. The session cookie Flax returns is saved instead.</span>
+                                    </div>
+                                    <div class="settings-row">
+                                        <span class="settings-hint" id="flaxLoginState"></span>
+                                    </div>
+                                    <div class="settings-row">
+                                        <label for="settingsFlaxCookie">Session Cookie:</label>
+                                        <div class="settings-input-group">
+                                            <textarea id="settingsFlaxCookie" class="glass-input cl-masked-field" rows="1" placeholder="__Secure-better-auth.session_token=..." style="font-family: monospace; font-size: 12px; resize: vertical;" autocomplete="one-time-code"></textarea>
+                                            <button id="toggleFlaxCookieVisibility" class="glass-btn icon-only" title="Show/Hide">
+                                                <i class="fa-solid fa-eye"></i>
+                                            </button>
+                                            <button id="validateFlaxCookieBtn" class="settings-verify-btn" title="Validate Session">
+                                                <i class="fa-solid fa-check"></i>
+                                            </button>
+                                            <button id="logoutFlaxBtn" class="glass-btn icon-only" title="Log out" style="display:none;">
+                                                <i class="fa-solid fa-right-from-bracket"></i>
+                                            </button>
+                                        </div>
+                                        <span class="settings-hint">Filled in automatically after logging in. Accounts made with Google/Discord can paste the <code>__Secure-better-auth.session_token</code> cookie from DevTools (api.flax.chat) instead. NSFW characters also need NSFW enabled in your flax.chat account settings.</span>
+                                    </div>
+                                    <div class="settings-row">
+                                        <label class="settings-checkbox-label">
+                                            <input type="checkbox" id="settingsFlaxTrackDownloads" checked>
+                                            <span>Report downloads to Flax</span>
+                                        </label>
+                                        <span class="settings-hint">Counts an import as a download on the character's Flax page, like the site's own download button.</span>
+                                    </div>
+                                </div>
+                                <div class="settings-group">
+                                    <div class="settings-group-title"><i class="fa-solid fa-ban"></i> Exclude Tags</div>
+                                    <div class="settings-row">
+                                        <div class="provider-exclude-tags-container">
+                                            <div class="provider-exclude-tags-pills" id="flaxExcludeTagsPills"></div>
+                                            <input type="text" class="glass-input provider-exclude-tags-input" id="flaxExcludeTagsInput" placeholder="Type a tag and press Enter" autocomplete="off">
+                                        </div>
+                                        <span class="settings-hint">Characters with these tags are hidden from Flax browse results.</span>
                                     </div>
                                 </div>
                             </div>
