@@ -29,6 +29,8 @@ import {
     flaxLogin,
     flaxLogout,
     isFlaxSessionActive,
+    getFlaxNsfwStatus,
+    flaxNsfwBlockReason,
 } from './flax-api.js';
 
 const {
@@ -886,6 +888,12 @@ function initFlaxView() {
         flaxNsfwEnabled = !flaxNsfwEnabled;
         setSetting('flaxNsfw', flaxNsfwEnabled);
         updateNsfwToggle();
+        if (flaxNsfwEnabled) {
+            // The toggle only asks Flax for NSFW; the account decides. Say so when it wont.
+            if (!getFlaxNsfwStatus()) await flaxValidateSession(apiRequest);
+            const reason = flaxNsfwBlockReason();
+            if (reason) showToast(reason, 'warning', 9000);
+        }
         reload();
     });
     updateNsfwToggle();
@@ -1041,7 +1049,8 @@ function updateNsfwToggle() {
     if (flaxNsfwEnabled && sessionActive) {
         btn.classList.add('active');
         btn.innerHTML = '<i class="fa-solid fa-fire"></i> <span>NSFW On</span>';
-        btn.title = 'NSFW characters shown; mixed SFW/NSFW cards import their NSFW version. Click for SFW only.';
+        btn.title = flaxNsfwBlockReason()
+            || 'NSFW characters shown; mixed SFW/NSFW cards import their NSFW version. Click for SFW only.';
     } else {
         btn.classList.remove('active');
         btn.innerHTML = '<i class="fa-solid fa-shield-halved"></i> <span>SFW Only</span>';
@@ -1121,8 +1130,9 @@ async function afterLogin(result) {
     flaxAccount = result.user || null;
     if (result.cookie) setSetting('flaxCookie', result.cookie);
     flaxNsfwEnabled = getSetting('flaxNsfw') === true;
-    if (result.nsfwEnabled === false) {
-        showToast('Logged in to Flax. Your account has NSFW content turned off; enable it in your flax.chat settings to see NSFW characters.', 'warning', 7000);
+    const reason = flaxNsfwBlockReason(result.nsfw || getFlaxNsfwStatus());
+    if (reason) {
+        showToast(`Logged in to Flax. ${reason}`, 'warning', 9000);
     } else {
         showToast(`Logged in to Flax${flaxAccount?.username ? ` as ${flaxAccount.username}` : ''}`, 'success');
     }

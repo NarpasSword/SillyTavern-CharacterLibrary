@@ -4071,7 +4071,7 @@ function setupSettingsModal() {
                 if (flaxCookieInput) flaxCookieInput.value = getSetting('flaxCookie') || '';
                 renderFlaxLoginState({ valid: true, user: result.user, expires: result.expires });
                 if (result.nsfwEnabled === false) {
-                    showToast('Logged in, but NSFW is turned off in your Flax account settings.', 'warning', 6000);
+                    showToast(window.flaxNsfwBlockReason?.(result.nsfw) || 'Logged in, but NSFW is turned off in your Flax account settings.', 'warning', 9000);
                 } else {
                     showToast('Logged in to Flax', 'success');
                 }
@@ -4096,8 +4096,8 @@ function setupSettingsModal() {
                 }
                 flaxCookieInput.value = getSetting('flaxCookie') || typed;
                 showToast(result.nsfwEnabled === false
-                    ? 'Session valid, but NSFW is turned off in your Flax account settings.'
-                    : 'Flax session valid', result.nsfwEnabled === false ? 'warning' : 'success');
+                    ? `Session valid. ${window.flaxNsfwBlockReason?.(result.nsfw) || 'NSFW is turned off in your Flax account settings.'}`
+                    : 'Flax session valid', result.nsfwEnabled === false ? 'warning' : 'success', result.nsfwEnabled === false ? 9000 : undefined);
                 return true;
             });
         };

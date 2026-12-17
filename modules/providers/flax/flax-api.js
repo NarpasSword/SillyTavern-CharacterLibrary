@@ -106,6 +106,31 @@ async function flaxJson(pathAndQuery, apiRequest) {
 // AUTH (cl-helper cookie session)
 // ========================================
 
+let flaxNsfwStatus = null; // { enabled, regionLocked, ageVerified, verification } from the last validation
+
+/** Account-side NSFW state from the last login/validation, or null if unknown. */
+export function getFlaxNsfwStatus() {
+    return flaxNsfwStatus;
+}
+
+/**
+ * Why Flax will not return NSFW characters to this account, or null if nothing blocks it.
+ * @param {Object|null} status - from getFlaxNsfwStatus()
+ * @returns {string|null}
+ */
+export function flaxNsfwBlockReason(status = flaxNsfwStatus) {
+    if (!status) return null;
+    if (status.regionLocked && !status.ageVerified) {
+        return 'Flax locks NSFW in your region until you verify your age on flax.chat'
+            + (status.verification === 'document' ? ' (ID document check)' : '')
+            + '. Until then Flax returns no NSFW characters to your account.';
+    }
+    if (!status.enabled) {
+        return 'NSFW is turned off in your flax.chat account settings, so Flax returns no NSFW characters. Turn it on at flax.chat → Settings.';
+    }
+    return null;
+}
+
 /** @returns {boolean} */
 export function isFlaxSessionActive() {
     return flaxSessionActive;
@@ -130,6 +155,7 @@ export async function flaxLogin(apiRequest, email, password) {
             return { ok: false, error: data?.error || `Login failed (HTTP ${resp.status})`, code: data?.code };
         }
         flaxSessionActive = true;
+        if (data.nsfw) flaxNsfwStatus = data.nsfw;
         return data;
     } catch (err) {
         return { ok: false, error: err.message || 'Network error' };
@@ -156,6 +182,7 @@ export async function flaxValidateSession(apiRequest) {
         const { resp, data } = await helperJson(apiRequest, '/flax-validate');
         if (!resp.ok || !data) return { valid: false, transient: true, reason: 'validation request failed' };
         flaxSessionActive = data.valid === true;
+        flaxNsfwStatus = data.valid ? (data.nsfw || null) : null;
         return data;
     } catch {
         return { valid: false, transient: true, reason: 'network error' };
@@ -177,6 +204,7 @@ export async function fetchFlaxSessionInfo(apiRequest) {
 export async function flaxLogout(apiRequest) {
     try { await apiRequest(`${CL_HELPER_PLUGIN_BASE}/flax-logout`, 'POST'); } catch { /* ignore */ }
     flaxSessionActive = false;
+    flaxNsfwStatus = null;
 }
 
 // ========================================

@@ -31,6 +31,7 @@ import {
     flaxLogout,
     fetchFlaxSessionInfo,
     checkFlaxPluginAvailable,
+    flaxNsfwBlockReason,
 } from './flax-api.js';
 
 let api = null;
@@ -483,5 +484,7 @@ window.flaxLogout = async () => {
 };
 
 window.flaxSessionInfo = async () => fetchFlaxSessionInfo(CoreAPI.apiRequest);
+
+window.flaxNsfwBlockReason = (status) => flaxNsfwBlockReason(status ?? undefined);
 
 export default flaxProvider;

@@ -1080,16 +1080,22 @@ async function validateFlaxSession() {
         flaxSessionExpires = Date.parse(data.session.expiresAt);
     }
 
-    // NSFW visibility is an account setting on Flax; read it best-effort from the profile.
+    // NSFW visibility is an account setting on Flax (GET /settings, what flax.chat's own
+    // ProfileProvider reads). Some regions also lock NSFW behind a document age check.
     let nsfwEnabled = null;
+    let nsfw = null;
     try {
-        const p = await fetch(`${FLAX_API_BASE}/profile`, { headers: flaxHeaders() });
-        captureFlaxCookies(p);
-        if (p.ok) {
-            const prof = await p.json();
-            const found = [prof, prof?.profile, prof?.settings, prof?.profile?.settings]
-                .find(o => o && typeof o.nsfwEnabled === 'boolean');
-            if (found) nsfwEnabled = found.nsfwEnabled;
+        const sr = await fetch(`${FLAX_API_BASE}/settings`, { headers: flaxHeaders() });
+        captureFlaxCookies(sr);
+        if (sr.ok) {
+            const st = (await sr.json())?.settings || {};
+            nsfw = {
+                enabled: st.nsfwEnabled === true,
+                regionLocked: st.nsfwRegionLocked === true,
+                ageVerified: st.ageVerified18 === true,
+                verification: st.nsfwAgeVerification || null,
+            };
+            nsfwEnabled = nsfw.enabled && !(nsfw.regionLocked && !nsfw.ageVerified);
         }
     } catch { /* optional */ }
 
@@ -1098,6 +1104,7 @@ async function validateFlaxSession() {
         valid: true,
         user: { id: u.id, name: u.name || null, username: u.username || u.displayUsername || null },
         nsfwEnabled,
+        nsfw,
         expires: flaxSessionExpires,
     };
 }
@@ -1149,6 +1156,7 @@ function registerFlaxRoutes(router) {
                 cookie: flaxCookieHeader(),
                 user: check.user || { name: data?.user?.name || null },
                 nsfwEnabled: check.nsfwEnabled ?? null,
+                nsfw: check.nsfw ?? null,
                 expires: flaxSessionExpires,
             });
         } catch (err) {
