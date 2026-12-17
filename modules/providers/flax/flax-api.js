@@ -162,6 +162,21 @@ export async function flaxLogin(apiRequest, email, password) {
     }
 }
 
+/**
+ * Route cl-helper's Flax calls through an HTTP proxy (e.g. a VPN container); '' clears it.
+ * @returns {Promise<{ok:boolean, proxy?:string|null, error?:string}>}
+ */
+export async function flaxSetProxy(apiRequest, proxy) {
+    try {
+        const { resp, data } = await helperJson(apiRequest, '/flax-set-proxy', 'POST', { proxy: proxy || '' });
+        if (resp.status === 404) return { ok: false, error: 'cl-helper 1.14.0 or newer is needed for a Flax proxy' };
+        if (!resp.ok || !data?.ok) return { ok: false, error: data?.error || `HTTP ${resp.status}` };
+        return { ok: true, proxy: data.proxy ?? null };
+    } catch (err) {
+        return { ok: false, error: err.message || 'Network error' };
+    }
+}
+
 /** Push a saved cookie string into cl-helper's jar. */
 export async function flaxSetCookie(apiRequest, cookie) {
     try {

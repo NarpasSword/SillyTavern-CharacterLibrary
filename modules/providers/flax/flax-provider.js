@@ -26,6 +26,7 @@ import {
     stripHtml,
     isFlaxSessionActive,
     flaxSetCookie,
+    flaxSetProxy,
     flaxValidateSession,
     flaxLogin,
     flaxLogout,
@@ -62,7 +63,12 @@ class FlaxProvider extends ProviderBase {
     get icon() { return 'fa-solid fa-wheat-awn'; }
     get iconUrl() { return `${FLAX_SITE_BASE}/icon.png`; }
     // SFW browsing works through ST's /proxy/ without cl-helper; login (and so NSFW) needs it.
-    get clHelperFeatures() { return { login: { minVersion: '1.13.0', label: 'Flax login / NSFW' } }; }
+    get clHelperFeatures() {
+        return {
+            login: { minVersion: '1.13.0', label: 'Flax login / NSFW' },
+            proxy: { minVersion: '1.14.0', label: 'Flax proxy' },
+        };
+    }
     get browseView() { return flaxBrowseView; }
 
     get linkStatFields() {
@@ -82,10 +88,14 @@ class FlaxProvider extends ProviderBase {
         // Restore a saved session into cl-helper (its jar is in-memory, so it empties on ST
         // restart). Fire-and-forget: init is boot-critical and cl-helper may be absent.
         const saved = coreAPI.getSetting('flaxCookie');
-        if (saved) {
+        const proxy = coreAPI.getSetting('flaxProxy');
+        if (saved || proxy) {
             (async () => {
                 try {
                     if (!(await checkFlaxPluginAvailable(coreAPI.apiRequest))) return;
+                    // The proxy decides which region Flax sees, so set it before validating.
+                    if (proxy) await flaxSetProxy(coreAPI.apiRequest, proxy);
+                    if (!saved) return;
                     const info = await fetchFlaxSessionInfo(coreAPI.apiRequest);
                     if (!info.active) {
                         const set = await flaxSetCookie(coreAPI.apiRequest, saved);
@@ -484,6 +494,8 @@ window.flaxLogout = async () => {
 };
 
 window.flaxSessionInfo = async () => fetchFlaxSessionInfo(CoreAPI.apiRequest);
+
+window.flaxSetProxy = async (proxy) => flaxSetProxy(CoreAPI.apiRequest, proxy);
 
 window.flaxNsfwBlockReason = (status) => flaxNsfwBlockReason(status ?? undefined);
 

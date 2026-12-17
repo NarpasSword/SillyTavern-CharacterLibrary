@@ -2908,6 +2908,11 @@ https://jannyai.com/characters/uuid_slug
                                         </label>
                                         <span class="settings-hint">Counts an import as a download on the character's Flax page, like the site's own download button.</span>
                                     </div>
+                                    <div class="settings-row">
+                                        <label for="settingsFlaxProxy">Flax Proxy:</label>
+                                        <input type="text" id="settingsFlaxProxy" class="glass-input" placeholder="http://gluetun:8888 (optional)" autocomplete="off" spellcheck="false" style="font-family: monospace; font-size: 12px;">
+                                        <span class="settings-hint">Sends only cl-helper's Flax requests through this HTTP proxy, as seen from the SillyTavern server (for example a VPN container on the same Docker network). Flax hides NSFW in some regions until an ID check, and decides the region from the address it sees. Needs cl-helper 1.14.0. Leave empty to connect directly.</span>
+                                    </div>
                                 </div>
                                 <div class="settings-group">
                                     <div class="settings-group-title"><i class="fa-solid fa-ban"></i> Exclude Tags</div>

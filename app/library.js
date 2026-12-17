@@ -567,6 +567,7 @@ const DEFAULT_SETTINGS = {
     flaxCookie: null,
     flaxEmail: null,
     flaxTrackDownloads: true,
+    flaxProxy: '',
     civitaiApiKey: null,
     pixivCookie: null,
 
@@ -1931,6 +1932,7 @@ function setupSettingsModal() {
     const flaxPasswordInput = document.getElementById('settingsFlaxPassword');
     const flaxCookieInput = document.getElementById('settingsFlaxCookie');
     const flaxTrackDownloadsCheckbox = document.getElementById('settingsFlaxTrackDownloads');
+    const flaxProxyInput = document.getElementById('settingsFlaxProxy');
     const ctAutoKeepAliveCheckbox = document.getElementById('settingsCtAutoKeepAlive');
     const wyvernEmailInput = document.getElementById('settingsWyvernEmail');
     const wyvernPasswordInput = document.getElementById('settingsWyvernPassword');
@@ -2540,6 +2542,7 @@ function setupSettingsModal() {
         if (flaxPasswordInput) flaxPasswordInput.value = '';
         if (flaxCookieInput) flaxCookieInput.value = getSetting('flaxCookie') || '';
         if (flaxTrackDownloadsCheckbox) flaxTrackDownloadsCheckbox.checked = getSetting('flaxTrackDownloads') !== false;
+        if (flaxProxyInput) flaxProxyInput.value = getSetting('flaxProxy') || '';
         renderFlaxLoginState();
         if (wyvernEmailInput) wyvernEmailInput.value = getSetting('wyvernEmail') || '';
         if (wyvernPasswordInput) wyvernPasswordInput.value = getSetting('wyvernPassword') || '';
@@ -3549,6 +3552,7 @@ function setupSettingsModal() {
     }
 
     const doSaveSettings = () => {
+        const prevFlaxProxy = getSetting('flaxProxy') || '';
         const newHighlightColor = highlightColorInput ? highlightColorInput.value : DEFAULT_SETTINGS.highlightColor;
         
         setSettings({
@@ -3564,6 +3568,7 @@ function setupSettingsModal() {
             flaxEmail: flaxEmailInput ? (flaxEmailInput.value.trim() || null) : getSetting('flaxEmail'),
             flaxCookie: flaxCookieInput ? (flaxCookieInput.value?.trim() || null) : getSetting('flaxCookie'),
             flaxTrackDownloads: flaxTrackDownloadsCheckbox ? flaxTrackDownloadsCheckbox.checked : true,
+            flaxProxy: flaxProxyInput ? flaxProxyInput.value.trim() : (getSetting('flaxProxy') || ''),
             wyvernEmail: wyvernEmailInput ? (wyvernEmailInput.value || null) : null,
             wyvernPassword: wyvernPasswordInput ? (wyvernPasswordInput.value || null) : null,
             wyvernRememberCredentials: wyvernRememberCredsCheckbox ? wyvernRememberCredsCheckbox.checked : false,
@@ -3676,6 +3681,23 @@ function setupSettingsModal() {
         
         showToast('Settings saved', 'success');
         closeModal();
+
+        const nextFlaxProxy = getSetting('flaxProxy') || '';
+        if (nextFlaxProxy !== prevFlaxProxy && typeof window.flaxSetProxy === 'function') {
+            (async () => {
+                const r = await window.flaxSetProxy(nextFlaxProxy);
+                if (!r.ok) {
+                    showToast(`Flax proxy not applied: ${r.error}`, 'error', 7000);
+                    return;
+                }
+                // The region Flax sees just changed; re-check what the account may show.
+                const v = await window.flaxValidateSession?.();
+                const reason = v?.valid ? window.flaxNsfwBlockReason?.(v.nsfw) : null;
+                showToast(r.proxy ? `Flax requests now go through ${r.proxy}` : 'Flax requests now connect directly',
+                    'success');
+                if (reason) showToast(reason, 'warning', 9000);
+            })();
+        }
         
         performSearch();
 

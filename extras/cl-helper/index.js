@@ -8,6 +8,9 @@ import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { homedir, tmpdir } from 'node:os';
 import { createServer } from 'node:net';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { connect as tlsConnect } from 'node:tls';
 import { join, resolve, sep, dirname } from 'node:path';
 import { existsSync, mkdirSync, readdirSync, rmSync, readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { stat, lstat, readFile, writeFile, rename, unlink, readdir, open } from 'node:fs/promises';
@@ -1041,6 +1044,105 @@ function parseFlaxCookieInput(input) {
     return [...out.keys()].some(k => k.endsWith('session_token')) ? out : null;
 }
 
+// ── Optional outbound proxy for Flax only ──
+// Flax gates NSFW by the caller's region (some US states require a document age check), so a
+// server can route just its Flax calls through an HTTP proxy such as a gluetun VPN container.
+// Set at runtime via POST /flax-set-proxy, else from env CL_HELPER_FLAX_PROXY. The tunnel is
+// HTTP CONNECT, so TLS stays end-to-end with api.flax.chat and the proxy never sees the cookie.
+let flaxProxy = parseFlaxProxy(process.env.CL_HELPER_FLAX_PROXY);
+
+function parseFlaxProxy(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    try {
+        const u = new URL(text.includes('://') ? text : `http://${text}`);
+        if (u.protocol !== 'http:' || !u.hostname || u.pathname.length > 1 || u.search || u.hash) return null;
+        return u;
+    } catch {
+        return null;
+    }
+}
+
+function flaxProxyLabel() {
+    return flaxProxy ? `${flaxProxy.hostname}:${flaxProxy.port || 80}` : null;
+}
+
+function openFlaxTunnel(target) {
+    return new Promise((resolve, reject) => {
+        const authority = `${target.hostname}:${target.port || 443}`;
+        const headers = { Host: authority };
+        if (flaxProxy.username) {
+            const cred = `${decodeURIComponent(flaxProxy.username)}:${decodeURIComponent(flaxProxy.password)}`;
+            headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(cred).toString('base64');
+        }
+        const req = httpRequest({
+            host: flaxProxy.hostname,
+            port: Number(flaxProxy.port) || 80,
+            method: 'CONNECT',
+            path: authority,
+            headers,
+            timeout: 15000,
+        });
+        req.once('connect', (res, socket) => {
+            if (res.statusCode !== 200) {
+                socket.destroy();
+                reject(new Error(`Flax proxy refused the tunnel (HTTP ${res.statusCode})`));
+                return;
+            }
+            resolve(socket);
+        });
+        req.once('timeout', () => req.destroy(new Error('Flax proxy timed out')));
+        req.once('error', (err) => reject(new Error(`Flax proxy unreachable: ${err.message}`)));
+        req.end();
+    });
+}
+
+/**
+ * fetch() for api.flax.chat that goes through the configured proxy, if any.
+ * Returns a real Response, so callers (getSetCookie, arrayBuffer, json) work unchanged.
+ */
+async function flaxUpstream(url, init = {}) {
+    if (!flaxProxy) return fetch(url, init);
+    const target = new URL(url);
+    const socket = await openFlaxTunnel(target);
+    const method = (init.method || 'GET').toUpperCase();
+    const headers = { ...(init.headers || {}), Host: target.host };
+    const body = init.body == null ? null : Buffer.from(init.body);
+    if (body) headers['Content-Length'] = String(body.length);
+    return new Promise((resolve, reject) => {
+        const req = httpsRequest({
+            host: target.hostname,
+            path: target.pathname + target.search,
+            method,
+            headers,
+            createConnection: () => tlsConnect({ socket, servername: target.hostname }),
+            timeout: 30000,
+        }, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.once('error', reject);
+            res.once('end', () => {
+                const out = new Headers();
+                const raw = res.rawHeaders;
+                for (let i = 0; i < raw.length; i += 2) {
+                    if (/^(transfer-encoding|connection|keep-alive)$/i.test(raw[i])) continue;
+                    out.append(raw[i], raw[i + 1]);
+                }
+                const noBody = method === 'HEAD' || [204, 205, 304].includes(res.statusCode);
+                resolve(new Response(noBody ? null : Buffer.concat(chunks), {
+                    status: res.statusCode,
+                    statusText: res.statusMessage || '',
+                    headers: out,
+                }));
+            });
+        });
+        req.once('timeout', () => req.destroy(new Error('Flax request timed out')));
+        req.once('error', (err) => { socket.destroy(); reject(err); });
+        if (body) req.write(body);
+        req.end();
+    });
+}
+
 function flaxHeaders(extra = {}) {
     const headers = {
         'User-Agent': FLAX_UA,
@@ -1061,7 +1163,7 @@ async function validateFlaxSession() {
     if (!flaxHasSession()) return { valid: false, transient: true, reason: 'no session stored' };
     let resp;
     try {
-        resp = await fetch(`${FLAX_API_BASE}/api/auth/get-session`, { headers: flaxHeaders() });
+        resp = await flaxUpstream(`${FLAX_API_BASE}/api/auth/get-session`, { headers: flaxHeaders() });
     } catch (err) {
         return { valid: false, transient: true, reason: err.message };
     }
@@ -1085,7 +1187,7 @@ async function validateFlaxSession() {
     let nsfwEnabled = null;
     let nsfw = null;
     try {
-        const sr = await fetch(`${FLAX_API_BASE}/settings`, { headers: flaxHeaders() });
+        const sr = await flaxUpstream(`${FLAX_API_BASE}/settings`, { headers: flaxHeaders() });
         captureFlaxCookies(sr);
         if (sr.ok) {
             const st = (await sr.json())?.settings || {};
@@ -1123,7 +1225,7 @@ function registerFlaxRoutes(router) {
             return res.status(400).json({ ok: false, error: 'email and password are required' });
         }
         try {
-            const response = await fetch(`${FLAX_API_BASE}/api/auth/sign-in/email`, {
+            const response = await flaxUpstream(`${FLAX_API_BASE}/api/auth/sign-in/email`, {
                 method: 'POST',
                 headers: {
                     'User-Agent': FLAX_UA,
@@ -1190,14 +1292,31 @@ function registerFlaxRoutes(router) {
 
     /** GET /flax-session  Stored-state read only; makes no Flax request. */
     router.get('/flax-session', (_req, res) => {
-        res.json({ active: flaxHasSession(), expires: flaxSessionExpires });
+        res.json({ active: flaxHasSession(), expires: flaxSessionExpires, proxy: flaxProxyLabel() });
+    });
+
+    /**
+     * POST /flax-set-proxy { proxy: "http://host:port" | "" }
+     * Routes only Flax calls through an HTTP proxy (e.g. a VPN container). Empty goes back to
+     * the CL_HELPER_FLAX_PROXY env default, or direct when that is unset.
+     */
+    router.post('/flax-set-proxy', (req, res) => {
+        const raw = typeof req.body?.proxy === 'string' ? req.body.proxy.trim() : '';
+        if (!raw) {
+            flaxProxy = parseFlaxProxy(process.env.CL_HELPER_FLAX_PROXY);
+            return res.json({ ok: true, proxy: flaxProxyLabel() });
+        }
+        const parsed = parseFlaxProxy(raw);
+        if (!parsed) return res.status(400).json({ ok: false, error: 'Proxy must look like http://host:port' });
+        flaxProxy = parsed;
+        res.json({ ok: true, proxy: flaxProxyLabel() });
     });
 
     /** POST /flax-logout  Revokes the session on Flax (best-effort) and clears the jar. */
     router.post('/flax-logout', async (_req, res) => {
         if (flaxHasSession()) {
             try {
-                await fetch(`${FLAX_API_BASE}/api/auth/sign-out`, {
+                await flaxUpstream(`${FLAX_API_BASE}/api/auth/sign-out`, {
                     method: 'POST',
                     headers: flaxHeaders({ 'Content-Type': 'application/json' }),
                     body: '{}',
@@ -1230,7 +1349,7 @@ function registerFlaxRoutes(router) {
         }
         try {
             const isPost = req.method === 'POST';
-            const response = await fetch(targetUrl.toString(), {
+            const response = await flaxUpstream(targetUrl.toString(), {
                 method: req.method,
                 headers: flaxHeaders(isPost ? { 'Content-Type': 'application/json' } : {}),
                 body: isPost ? '{}' : undefined,
