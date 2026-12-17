@@ -953,7 +953,7 @@ const flaxCookies = new Map();
 let flaxSessionExpires = null;
 
 const FLAX_UUID = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
-// API paths the proxy forwards, per method (read-only browsing plus the download counter).
+// API paths the proxy forwards, per method (browsing, the download counter, following).
 const FLAX_ALLOWED = {
     GET: [
         /^\/characters$/,
@@ -967,9 +967,12 @@ const FLAX_ALLOWED = {
         new RegExp(`^/collections/${FLAX_UUID}(/characters)?$`),
         /^\/profile$/,
         /^\/api\/auth\/get-session$/,
+        /^\/feed$/,
+        /^\/users\/[A-Za-z0-9_.-]{1,64}\/following$/,
     ],
     POST: [
         new RegExp(`^/characters/${FLAX_UUID}/download$`),
+        /^\/users\/[A-Za-z0-9_.-]{1,64}\/(follow|unfollow)$/,
     ],
 };
 

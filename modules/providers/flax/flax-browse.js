@@ -31,6 +31,10 @@ import {
     isFlaxSessionActive,
     getFlaxNsfwStatus,
     flaxNsfwBlockReason,
+    fetchFlaxFollowing,
+    fetchFlaxFeed,
+    flaxSetFollowing,
+    FLAX_FEED_PAGE_SIZE,
 } from './flax-api.js';
 
 const {
@@ -73,6 +77,9 @@ let flaxDetailFetchToken = 0;
 
 /** @type {{username: string, displayName: string}|null} creator view (exact listing, not a search) */
 let flaxCreator = null;
+let flaxCreatorIsFollowing = false;
+/** 'browse' (all characters) or 'following' (feed from followed creators) */
+let flaxViewMode = 'browse';
 let flaxCreatorTotalPages = 1;
 
 // Filters
@@ -139,6 +146,10 @@ function applyClientFilters(list) {
     return list.filter(h => {
         if (!flaxNsfwEnabled && h.isNSFW === NSFW_LEVEL.NSFW) return false;
         if (exclude.size && hitTags(h).some(t => exclude.has(t.toLowerCase()))) return false;
+        if (isFeedView() && flaxIncludeTags.size) {
+            const have = new Set(hitTags(h).map(t => t.toLowerCase()));
+            if (![...flaxIncludeTags].every(t => have.has(t.toLowerCase()))) return false;
+        }
         if (flaxFilterHideOwned && isCharInLocalLibrary(h)) return false;
         if (flaxFilterHidePossible && isCharPossibleMatchObj(h)) return false;
         return true;
@@ -147,7 +158,12 @@ function applyClientFilters(list) {
 
 function hasClientFilters() {
     return flaxFilterHideOwned || flaxFilterHidePossible || flaxExcludeTags.size > 0
-        || getProviderExcludeTags('flax').length > 0;
+        || getProviderExcludeTags('flax').length > 0 || (isFeedView() && flaxIncludeTags.size > 0);
+}
+
+/** True when the grid shows the followed-creators feed (not a creator's own list). */
+function isFeedView() {
+    return flaxViewMode === 'following' && !flaxCreator;
 }
 
 // ========================================
@@ -271,7 +287,11 @@ async function fetchPage(page) {
     if (flaxCreator) {
         const data = await fetchCreatorCharacters(flaxCreator.username, page, nsfw, apiRequest);
         flaxCreatorTotalPages = data.totalPages || 1;
+        if (page === 1) setCreatorFollowState(data.isFollowing, data.isOwnProfile);
         return { characters: data.characters, hasMore: page < flaxCreatorTotalPages };
+    }
+    if (flaxViewMode === 'following') {
+        return fetchFlaxFeed(page, nsfw, apiRequest);
     }
     return searchCharacters({
         query: flaxCurrentSearch,
@@ -291,9 +311,17 @@ function rememberTags(list) {
 async function loadCharacters(append = false) {
     if (append && flaxIsLoading) return;
     const thisToken = ++flaxLoadToken;
+    const grid = document.getElementById('flaxGrid');
+    if (isFeedView() && !isFlaxSessionActive()) {
+        flaxCharacters = [];
+        flaxHasMore = false;
+        flaxIsLoading = false;
+        renderFeedEmpty('login');
+        updateLoadMore();
+        return;
+    }
     flaxIsLoading = true;
 
-    const grid = document.getElementById('flaxGrid');
     const loadMoreBtn = document.getElementById('flaxLoadMoreBtn');
     if (!append && grid) renderSkeletonGrid(grid);
     if (loadMoreBtn) {
@@ -309,8 +337,9 @@ async function loadCharacters(append = false) {
         flaxHasMore = data.hasMore;
 
         // Client-side filters can thin a page out; top it up from the next few pages.
+        const pageSize = isFeedView() ? FLAX_FEED_PAGE_SIZE : FLAX_PAGE_SIZE;
         let autoFetches = 0;
-        while (hasClientFilters() && hits.length < FLAX_PAGE_SIZE / 2 && flaxHasMore && autoFetches < 3 && delegatesInitialized) {
+        while (hasClientFilters() && hits.length < pageSize / 2 && flaxHasMore && autoFetches < 3 && delegatesInitialized) {
             autoFetches++;
             flaxCurrentPage++;
             data = await fetchPage(flaxCurrentPage);
@@ -329,7 +358,9 @@ async function loadCharacters(append = false) {
         }
         renderGrid(flaxCharacters, append);
 
-        if (!append && flaxCharacters.length === 0 && grid) {
+        if (!append && flaxCharacters.length === 0 && grid && isFeedView()) {
+            renderFeedEmpty(data.total > 0 || hasClientFilters() ? 'filtered' : 'empty');
+        } else if (!append && flaxCharacters.length === 0 && grid) {
             grid.innerHTML = `
                 <div style="grid-column: 1 / -1; padding: 40px; text-align: center; color: var(--text-muted);">
                     <i class="fa-solid fa-search" style="font-size: 2rem; opacity: 0.5;"></i>
@@ -873,6 +904,12 @@ function initFlaxView() {
         reload();
     });
     on('flaxClearAuthorBtn', 'click', () => clearCreatorFilter(true));
+    on('flaxFollowCreatorBtn', 'click', () => toggleFollowCreator());
+    document.querySelectorAll('.flax-view-btn').forEach(btn => {
+        btn.addEventListener('click', () => switchViewMode(btn.dataset.flaxView));
+    });
+    on('flaxFeedRefreshBtn', 'click', () => reload());
+    updateViewModeUI();
     on('flaxLoadMoreBtn', 'click', () => {
         flaxCurrentPage++;
         loadCharacters(true);
@@ -999,9 +1036,122 @@ function initFlaxView() {
     }
 }
 
+// ========================================
+// FOLLOWING
+// ========================================
+
+function renderFeedEmpty(reason) {
+    const grid = document.getElementById('flaxGrid');
+    if (!grid) return;
+    if (reason === 'login') {
+        grid.innerHTML = `
+            <div class="chub-timeline-empty">
+                <i class="fa-solid fa-key"></i>
+                <h3>Login Required</h3>
+                <p>Log in to your Flax account to see new characters from creators you follow.</p>
+                <button class="action-btn primary" id="flaxFeedLoginBtn">
+                    <i class="fa-solid fa-sign-in-alt"></i> Log In
+                </button>
+            </div>`;
+        document.getElementById('flaxFeedLoginBtn')?.addEventListener('click', () => openFlaxLoginModal());
+    } else if (reason === 'filtered') {
+        grid.innerHTML = `
+            <div class="chub-timeline-empty">
+                <i class="fa-solid fa-filter"></i>
+                <h3>No Matching Characters</h3>
+                <p>No characters from creators you follow match your current filters.</p>
+            </div>`;
+    } else {
+        grid.innerHTML = `
+            <div class="chub-timeline-empty">
+                <i class="fa-solid fa-inbox"></i>
+                <h3>No Characters Yet</h3>
+                <p>Follow creators to see their new characters here: open a creator from any card and click Follow, or use Manage to follow by name.</p>
+            </div>`;
+    }
+}
+
+function updateViewModeUI() {
+    document.querySelectorAll('.flax-view-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.flaxView === flaxViewMode);
+    });
+    const following = flaxViewMode === 'following';
+    document.getElementById('flaxFollowingHeader')?.classList.toggle('hidden', !following || !!flaxCreator);
+    // Flax's feed is newest-first only, so the sort select does not apply there.
+    document.getElementById('flaxSortSelect')?.closest('.browse-sort-container')
+        ?.classList.toggle('browse-filter-hidden', following && !flaxCreator);
+    if (!following || flaxCreator) view?.closeFollowingManager?.();
+}
+
+function switchViewMode(mode) {
+    if (mode !== 'browse' && mode !== 'following') return;
+    if (mode === flaxViewMode && !flaxCreator) return;
+    flaxViewMode = mode;
+    clearCreatorFilter(false);
+    if (mode === 'following') {
+        flaxCurrentSearch = '';
+        const input = document.getElementById('flaxSearchInput');
+        if (input) input.value = '';
+        document.getElementById('flaxClearSearchBtn')?.classList.add('hidden');
+    }
+    updateViewModeUI();
+    reload();
+}
+
+/** Strip a Flax profile URL or @handle down to a username. */
+function parseCreatorQuery(query) {
+    let q = String(query || '').trim();
+    const m = q.match(/flax\.chat\/(?:user|profile)\/([^/?#]+)/i);
+    if (m) q = decodeURIComponent(m[1]);
+    return q.replace(/^@/, '').trim();
+}
+
+function setCreatorFollowState(isFollowing, isOwn = false) {
+    flaxCreatorIsFollowing = !!isFollowing;
+    const btn = document.getElementById('flaxFollowCreatorBtn');
+    if (!btn) return;
+    if (!isFlaxSessionActive() || isOwn || !flaxCreator) {
+        btn.style.display = 'none';
+        return;
+    }
+    btn.style.display = '';
+    btn.disabled = false;
+    btn.classList.toggle('following', flaxCreatorIsFollowing);
+    btn.innerHTML = `<i class="fa-solid fa-heart"></i> <span>${flaxCreatorIsFollowing ? 'Following' : 'Follow'}</span>`;
+    btn.title = flaxCreatorIsFollowing ? 'Unfollow on Flax' : 'Follow on Flax';
+}
+
+async function toggleFollowCreator() {
+    if (!flaxCreator) return;
+    if (!isFlaxSessionActive()) {
+        showToast('Log in to Flax to follow creators', 'warning');
+        openFlaxLoginModal();
+        return;
+    }
+    const { username, displayName } = flaxCreator;
+    const btn = document.getElementById('flaxFollowCreatorBtn');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+    }
+    const follow = !flaxCreatorIsFollowing;
+    const r = await flaxSetFollowing(username, follow, apiRequest);
+    if (r.ok) {
+        showToast(follow ? `Now following ${displayName}` : `Unfollowed ${displayName}`, follow ? 'success' : 'info');
+        setCreatorFollowState(follow);
+    } else {
+        showToast(`Could not ${follow ? 'follow' : 'unfollow'} ${displayName}: ${r.error}`, 'error');
+        setCreatorFollowState(flaxCreatorIsFollowing);
+    }
+}
+
 function doSearch() {
     const val = (document.getElementById('flaxSearchInput')?.value || '').trim();
     clearCreatorFilter(false);
+    if (val && flaxViewMode === 'following') {
+        flaxViewMode = 'browse';
+        updateViewModeUI();
+    }
     flaxCurrentSearch = val;
     document.getElementById('flaxClearSearchBtn')?.classList.toggle('hidden', !val);
     reload();
@@ -1030,6 +1180,13 @@ function filterByCreator(username, displayName) {
         window.pushOverlayGuard?.();
         view._cdRef = { username, name: flaxCreator.displayName };
     }
+    const followBtn = document.getElementById('flaxFollowCreatorBtn');
+    if (followBtn) {
+        followBtn.style.display = isFlaxSessionActive() ? '' : 'none';
+        followBtn.disabled = true;
+        followBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+    }
+    updateViewModeUI();
     closePreviewModal();
     reload();
 }
@@ -1037,8 +1194,10 @@ function filterByCreator(username, displayName) {
 function clearCreatorFilter(doReload = true) {
     const wasActive = !!flaxCreator;
     flaxCreator = null;
+    flaxCreatorIsFollowing = false;
     if (view) view._cdRef = null;
     document.getElementById('flaxAuthorBanner')?.classList.add('hidden');
+    updateViewModeUI();
     if (doReload && wasActive) reload();
 }
 
@@ -1263,7 +1422,10 @@ class FlaxBrowseView extends BrowseView {
         return {
             browseSortOptions: FLAX_SORT_OPTIONS.map(o => ({ value: o.value, label: o.label })),
             followingSortOptions: [],
-            viewModes: [],
+            viewModes: [
+                { value: 'browse', label: 'Browse' },
+                { value: 'following', label: 'Following' },
+            ],
         };
     }
 
@@ -1278,7 +1440,86 @@ class FlaxBrowseView extends BrowseView {
             filters: 'flaxFiltersBtn',
             nsfw: 'flaxNsfwToggle',
             refresh: 'flaxRefreshBtn',
+            modeBrowseSelector: '.flax-view-btn[data-flax-view="browse"]',
+            modeFollowSelector: '.flax-view-btn[data-flax-view="following"]',
+            modeBtnClass: 'flax-view-btn',
         };
+    }
+
+    get hasModeToggle() { return true; }
+
+    // ── Following Manager ───────────────────────────────────
+
+    get supportsFollowingManager() { return true; }
+
+    async getFollowedCreators() {
+        if (!isFlaxSessionActive()) return [];
+        try {
+            const list = await fetchFlaxFollowing(apiRequest);
+            return list.filter(f => f?.username).map(f => ({
+                id: f.username,
+                name: f.displayName || f.username,
+                username: f.username,
+                avatar: f.avatarUrl || '',
+                followedAt: Date.parse(f.followedAt) || 0,
+            }));
+        } catch (e) {
+            showToast(`Could not load followed creators: ${e.message}`, 'error');
+            return [];
+        }
+    }
+
+    async followCreator(query) {
+        if (!isFlaxSessionActive()) {
+            showToast('Log in to Flax to follow creators', 'warning');
+            return null;
+        }
+        const username = parseCreatorQuery(query);
+        if (!username) return null;
+        if (this._mgrCreators?.some(c => c.id.toLowerCase() === username.toLowerCase())) {
+            showToast(`Already following ${username}`, 'info');
+            return null;
+        }
+        const r = await flaxSetFollowing(username, true, apiRequest);
+        if (!r.ok) {
+            showToast(`Could not follow ${username}: ${r.error}`, 'error');
+            return null;
+        }
+        showToast(`Now following ${username}`, 'success');
+        this._feedStale = true;
+        return { id: username, name: username };
+    }
+
+    async unfollowCreator(id) {
+        const r = await flaxSetFollowing(id, false, apiRequest);
+        if (!r.ok) {
+            showToast(`Could not unfollow ${id}: ${r.error}`, 'error');
+            return false;
+        }
+        showToast(`Unfollowed ${id}`, 'info');
+        this._feedStale = true;
+        return true;
+    }
+
+    closeFollowingManager() {
+        super.closeFollowingManager?.();
+        if (this._feedStale && isFeedView()) {
+            this._feedStale = false;
+            reload();
+        }
+    }
+
+    browseCreatorFromManager(creator) {
+        this.closeFollowingManager();
+        filterByCreator(creator.username || creator.id, creator.name);
+    }
+
+    getFollowingManagerSortOptions() {
+        return [
+            { value: 'recent', label: 'Recently Followed' },
+            { value: 'name_asc', label: 'Name A-Z' },
+            { value: 'name_desc', label: 'Name Z-A' },
+        ];
     }
 
     /** Called by the settings panel after login/logout there. */
@@ -1287,6 +1528,7 @@ class FlaxBrowseView extends BrowseView {
         if (!isFlaxSessionActive()) flaxAccount = null;
         updateNsfwToggle();
         updateAccountButton();
+        if (flaxCreator) setCreatorFollowState(flaxCreatorIsFollowing);
         if (delegatesInitialized) reload();
     }
 
@@ -1294,6 +1536,15 @@ class FlaxBrowseView extends BrowseView {
         const sortOptions = FLAX_SORT_OPTIONS.map(o =>
             `<option value="${o.value}"${o.value === 'trending7d' ? ' selected' : ''}>${o.icon} ${o.label}</option>`).join('');
         return `
+            <div class="chub-view-toggle">
+                <button class="flax-view-btn active" data-flax-view="browse" title="Browse all characters">
+                    <i class="fa-solid fa-compass"></i> <span>Browse</span>
+                </button>
+                <button class="flax-view-btn" data-flax-view="following" title="New from creators you follow (requires login)">
+                    <i class="fa-solid fa-users"></i> <span>Following</span>
+                </button>
+            </div>
+
             <div class="browse-sort-container">
                 <select id="flaxSortSelect" class="glass-select" title="Sort order">
                     ${sortOptions}
@@ -1364,6 +1615,9 @@ class FlaxBrowseView extends BrowseView {
                         <span>Characters by <strong id="flaxAuthorBannerName">Creator</strong></span>
                     </div>
                     <div class="browse-author-banner-actions">
+                        <button id="flaxFollowCreatorBtn" class="glass-btn browse-author-follow-btn" title="Follow on Flax" style="display:none;">
+                            <i class="fa-solid fa-heart"></i> <span>Follow</span>
+                        </button>
                         <a id="flaxAuthorBannerLink" class="glass-btn icon-only" href="#" target="_blank" title="Open creator page on Flax">
                             <i class="fa-solid fa-external-link"></i>
                         </a>
@@ -1371,6 +1625,24 @@ class FlaxBrowseView extends BrowseView {
                             <i class="fa-solid fa-times"></i>
                         </button>
                     </div>
+                </div>
+
+                <div id="flaxFollowingHeader" class="hidden">
+                    <div class="chub-timeline-header">
+                        <div class="chub-timeline-header-left">
+                            <h3><i class="fa-solid fa-clock"></i> Timeline</h3>
+                            <p>New characters from creators you follow</p>
+                        </div>
+                        <div class="chub-timeline-header-right">
+                            <button class="glass-btn icon-only" id="flaxFeedRefreshBtn" title="Refresh timeline">
+                                <i class="fa-solid fa-sync"></i>
+                            </button>
+                            <button class="follow-mgr-toggle-btn glass-btn" id="flaxFollowMgrToggle" title="Manage followed creators">
+                                <i class="fa-solid fa-users-gear"></i> Manage
+                            </button>
+                        </div>
+                    </div>
+                    ${this.renderFollowingManagerPanel()}
                 </div>
 
                 <div id="flaxGrid" class="browse-grid"></div>
@@ -1570,6 +1842,7 @@ class FlaxBrowseView extends BrowseView {
     }
 
     applyDefaults(defaults) {
+        if (defaults.view === 'following') flaxViewMode = 'following';
         if (defaults.sort && FLAX_SORT_OPTIONS.some(o => o.value === defaults.sort)) {
             flaxSortMode = defaults.sort;
             const el = document.getElementById('flaxSortSelect');
@@ -1605,8 +1878,11 @@ class FlaxBrowseView extends BrowseView {
             flaxNsfwEnabled = false;
             flaxSelectedChar = null;
             flaxCreator = null;
+            flaxCreatorIsFollowing = false;
+            flaxViewMode = 'browse';
         }
         super.activate(container, options);
+        updateViewModeUI();
         delegatesInitialized = true;
         this.buildLocalLibraryLookup();
         const grid = document.getElementById('flaxGrid');

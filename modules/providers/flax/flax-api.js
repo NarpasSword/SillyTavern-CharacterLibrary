@@ -155,6 +155,7 @@ export async function flaxLogin(apiRequest, email, password) {
             return { ok: false, error: data?.error || `Login failed (HTTP ${resp.status})`, code: data?.code };
         }
         flaxSessionActive = true;
+        flaxMyUsername = null;
         if (data.nsfw) flaxNsfwStatus = data.nsfw;
         return data;
     } catch (err) {
@@ -220,6 +221,7 @@ export async function flaxLogout(apiRequest) {
     try { await apiRequest(`${CL_HELPER_PLUGIN_BASE}/flax-logout`, 'POST'); } catch { /* ignore */ }
     flaxSessionActive = false;
     flaxNsfwStatus = null;
+    flaxMyUsername = null;
 }
 
 // ========================================
@@ -288,9 +290,81 @@ export async function fetchCreatorCharacters(username, page = 1, nsfw = false, a
     return {
         characters: data?.characters || [],
         profile: data?.userProfile || null,
+        isFollowing: data?.isFollowing === true,
+        isOwnProfile: data?.isOwnProfile === true,
         totalPages: pg.totalPages || 1,
         total: pg.total || 0,
     };
+}
+
+// ========================================
+// FOLLOWING (needs a cl-helper session)
+// ========================================
+
+const FLAX_USERNAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+export const FLAX_FEED_PAGE_SIZE = 30;
+let flaxMyUsername = null;
+
+/** The logged-in account's Flax username (cached for the session). */
+export async function getFlaxMyUsername(apiRequest) {
+    if (flaxMyUsername) return flaxMyUsername;
+    const data = await flaxJson('/profile', apiRequest);
+    flaxMyUsername = data?.profile?.username || null;
+    return flaxMyUsername;
+}
+
+/**
+ * Every creator the account follows.
+ * @returns {Promise<Array<{userId:string, username:string, displayName:string, avatarUrl:string, followersCount:number, followedAt:string}>>}
+ */
+export async function fetchFlaxFollowing(apiRequest) {
+    const me = await getFlaxMyUsername(apiRequest);
+    if (!me) throw new Error('Flax did not return your username');
+    const out = [];
+    for (let page = 1; page <= 40; page++) {
+        const data = await flaxJson(`/users/${encodeURIComponent(me)}/following?page=${page}&limit=50`, apiRequest);
+        out.push(...(data?.following || []));
+        if (page >= (data?.pagination?.totalPages || 1)) break;
+    }
+    return out;
+}
+
+/**
+ * New characters from followed creators, newest first.
+ * @returns {Promise<{characters: Array, hasMore: boolean, total: number}>}
+ */
+export async function fetchFlaxFeed(page = 1, nsfw = false, apiRequest) {
+    const params = new URLSearchParams({
+        page: String(page),
+        limit: String(FLAX_FEED_PAGE_SIZE),
+        includeNSFW: nsfw ? 'true' : 'false',
+    });
+    const data = await flaxJson(`/feed?${params}`, apiRequest);
+    const pg = data?.pagination || {};
+    return {
+        characters: data?.characters || [],
+        hasMore: page < (pg.totalPages || 0),
+        total: pg.total || 0,
+    };
+}
+
+/**
+ * Follow or unfollow a creator by username.
+ * @returns {Promise<{ok:boolean, error?:string}>}
+ */
+export async function flaxSetFollowing(username, follow, apiRequest) {
+    if (!FLAX_USERNAME_RE.test(String(username || ''))) return { ok: false, error: 'Invalid Flax username' };
+    try {
+        const resp = await flaxFetch(`/users/${encodeURIComponent(username)}/${follow ? 'follow' : 'unfollow'}`,
+            apiRequest, { method: 'POST' });
+        if (resp.ok) return { ok: true };
+        let msg = `HTTP ${resp.status}`;
+        try { msg = (await resp.json())?.error || msg; } catch { /* not JSON */ }
+        if (resp.status === 404) msg = `No Flax creator named "${username}"`;
+        return { ok: false, error: msg };
+    } catch (err) {
+        return { ok: false, error: err.message || 'Network error' };
+    }
 }
 
 /**
