@@ -333,10 +333,10 @@ export async function fetchFlaxFollowing(apiRequest) {
  * New characters from followed creators, newest first.
  * @returns {Promise<{characters: Array, hasMore: boolean, total: number}>}
  */
-export async function fetchFlaxFeed(page = 1, nsfw = false, apiRequest) {
+export async function fetchFlaxFeed(page = 1, nsfw = false, apiRequest, limit = FLAX_FEED_PAGE_SIZE) {
     const params = new URLSearchParams({
         page: String(page),
-        limit: String(FLAX_FEED_PAGE_SIZE),
+        limit: String(limit),
         includeNSFW: nsfw ? 'true' : 'false',
     });
     const data = await flaxJson(`/feed?${params}`, apiRequest);
@@ -346,6 +346,48 @@ export async function fetchFlaxFeed(page = 1, nsfw = false, apiRequest) {
         hasMore: page < (pg.totalPages || 0),
         total: pg.total || 0,
     };
+}
+
+/** Sorts for the Following tab. Flax's /feed is ordered by last update and takes no sort param. */
+export const FLAX_FEED_SORT_OPTIONS = [
+    { value: 'created', label: 'Newest Created', icon: '🆕' },
+    { value: 'updated', label: 'Recently Updated', icon: '🔄' },
+    { value: 'likes', label: 'Most Likes', icon: '❤️' },
+    { value: 'messages', label: 'Most Messages', icon: '💬' },
+];
+const FEED_MAX_PAGES = 20; // 100 per page (Flax's cap) -> up to 2000 characters
+
+/**
+ * The whole feed (up to FEED_MAX_PAGES x 100), for sorts Flax cannot do server-side.
+ * @returns {Promise<{characters: Array, total: number, truncated: boolean}>}
+ */
+export async function fetchFlaxFeedAll(nsfw = false, apiRequest) {
+    const seen = new Set();
+    const out = [];
+    let total = 0;
+    let page = 1;
+    for (; page <= FEED_MAX_PAGES; page++) {
+        const data = await fetchFlaxFeed(page, nsfw, apiRequest, 100);
+        total = data.total;
+        for (const c of data.characters) {
+            if (c?.id && !seen.has(c.id)) {
+                seen.add(c.id);
+                out.push(c);
+            }
+        }
+        if (!data.hasMore || !data.characters.length) break;
+    }
+    return { characters: out, total, truncated: page > FEED_MAX_PAGES };
+}
+
+/** Sort feed characters client-side. 'updated' keeps Flax's own order. */
+export function sortFlaxFeed(list, sort) {
+    const time = (c) => Date.parse(c.createdAt || c.publishedAt || '') || 0;
+    const sorted = [...list];
+    if (sort === 'created') sorted.sort((a, b) => time(b) - time(a));
+    else if (sort === 'likes') sorted.sort((a, b) => (b.nLikes || 0) - (a.nLikes || 0) || time(b) - time(a));
+    else if (sort === 'messages') sorted.sort((a, b) => (b.nMessages || 0) - (a.nMessages || 0) || time(b) - time(a));
+    return sorted;
 }
 
 /**

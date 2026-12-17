@@ -35,6 +35,9 @@ import {
     fetchFlaxFeed,
     flaxSetFollowing,
     FLAX_FEED_PAGE_SIZE,
+    FLAX_FEED_SORT_OPTIONS,
+    fetchFlaxFeedAll,
+    sortFlaxFeed,
 } from './flax-api.js';
 
 const {
@@ -80,6 +83,9 @@ let flaxCreator = null;
 let flaxCreatorIsFollowing = false;
 /** 'browse' (all characters) or 'following' (feed from followed creators) */
 let flaxViewMode = 'browse';
+let flaxFeedSort = 'created';
+/** Whole feed, sorted, for client-side feed sorts; rebuilt on each page-1 load. */
+let flaxFeedCache = null;
 let flaxCreatorTotalPages = 1;
 
 // Filters
@@ -291,7 +297,21 @@ async function fetchPage(page) {
         return { characters: data.characters, hasMore: page < flaxCreatorTotalPages };
     }
     if (flaxViewMode === 'following') {
-        return fetchFlaxFeed(page, nsfw, apiRequest);
+        if (flaxFeedSort === 'updated') return fetchFlaxFeed(page, nsfw, apiRequest);
+        // Flax only orders the feed by last update; anything else needs the whole feed.
+        if (page === 1 || !flaxFeedCache) {
+            const all = await fetchFlaxFeedAll(nsfw, apiRequest);
+            flaxFeedCache = sortFlaxFeed(all.characters, flaxFeedSort);
+            if (all.truncated) {
+                showToast(`Sorted the ${flaxFeedCache.length} most recently updated of ${all.total} timeline characters.`, 'info', 6000);
+            }
+        }
+        const start = (page - 1) * FLAX_FEED_PAGE_SIZE;
+        return {
+            characters: flaxFeedCache.slice(start, start + FLAX_FEED_PAGE_SIZE),
+            hasMore: start + FLAX_FEED_PAGE_SIZE < flaxFeedCache.length,
+            total: flaxFeedCache.length,
+        };
     }
     return searchCharacters({
         query: flaxCurrentSearch,
@@ -945,6 +965,15 @@ function initFlaxView() {
         reload();
     });
     on('flaxRefreshBtn', 'click', () => reload());
+    const feedSortEl = document.getElementById('flaxFeedSortSelect');
+    if (feedSortEl) {
+        feedSortEl.value = flaxFeedSort;
+        CoreAPI.initCustomSelect?.(feedSortEl);
+        feedSortEl.addEventListener('change', () => {
+            flaxFeedSort = feedSortEl.value;
+            reload();
+        });
+    }
 
     // Tags dropdown
     const tagsDropdown = document.getElementById('flaxTagsDropdown');
@@ -1077,9 +1106,12 @@ function updateViewModeUI() {
     });
     const following = flaxViewMode === 'following';
     document.getElementById('flaxFollowingHeader')?.classList.toggle('hidden', !following || !!flaxCreator);
-    // Flax's feed is newest-first only, so the sort select does not apply there.
-    document.getElementById('flaxSortSelect')?.closest('.browse-sort-container')
-        ?.classList.toggle('browse-filter-hidden', following && !flaxCreator);
+    // The feed has its own sorts; a creator's list has none.
+    const feedSorts = following && !flaxCreator;
+    const browseSort = document.getElementById('flaxSortSelect')?.closest('.browse-sort-container');
+    const feedSort = document.getElementById('flaxFeedSortContainer');
+    browseSort?.classList.toggle('hidden', feedSorts);
+    feedSort?.classList.toggle('hidden', !feedSorts);
     if (!following || flaxCreator) view?.closeFollowingManager?.();
 }
 
@@ -1421,7 +1453,7 @@ class FlaxBrowseView extends BrowseView {
     getSettingsConfig() {
         return {
             browseSortOptions: FLAX_SORT_OPTIONS.map(o => ({ value: o.value, label: o.label })),
-            followingSortOptions: [],
+            followingSortOptions: FLAX_FEED_SORT_OPTIONS.map(o => ({ value: o.value, label: o.label })),
             viewModes: [
                 { value: 'browse', label: 'Browse' },
                 { value: 'following', label: 'Following' },
@@ -1436,6 +1468,7 @@ class FlaxBrowseView extends BrowseView {
     get mobileFilterIds() {
         return {
             sort: 'flaxSortSelect',
+            timelineSort: 'flaxFeedSortSelect',
             tags: 'flaxTagsBtn',
             filters: 'flaxFiltersBtn',
             nsfw: 'flaxNsfwToggle',
@@ -1549,6 +1582,12 @@ class FlaxBrowseView extends BrowseView {
                 <select id="flaxSortSelect" class="glass-select" title="Sort order">
                     ${sortOptions}
                     <option value="relevance">🎯 Relevance (search)</option>
+                </select>
+            </div>
+
+            <div class="browse-sort-container hidden" id="flaxFeedSortContainer">
+                <select id="flaxFeedSortSelect" class="glass-select" title="Sort timeline">
+                    ${FLAX_FEED_SORT_OPTIONS.map(o => `<option value="${o.value}">${o.icon} ${o.label}</option>`).join('')}
                 </select>
             </div>
 
@@ -1842,8 +1881,15 @@ class FlaxBrowseView extends BrowseView {
     }
 
     applyDefaults(defaults) {
-        if (defaults.view === 'following') flaxViewMode = 'following';
-        if (defaults.sort && FLAX_SORT_OPTIONS.some(o => o.value === defaults.sort)) {
+        if (defaults.view === 'following') {
+            flaxViewMode = 'following';
+            if (FLAX_FEED_SORT_OPTIONS.some(o => o.value === defaults.sort)) {
+                flaxFeedSort = defaults.sort;
+                const el = document.getElementById('flaxFeedSortSelect');
+                if (el) el.value = defaults.sort;
+            }
+        }
+        if (defaults.view !== 'following' && defaults.sort && FLAX_SORT_OPTIONS.some(o => o.value === defaults.sort)) {
             flaxSortMode = defaults.sort;
             const el = document.getElementById('flaxSortSelect');
             if (el) el.value = defaults.sort;
@@ -1880,6 +1926,8 @@ class FlaxBrowseView extends BrowseView {
             flaxCreator = null;
             flaxCreatorIsFollowing = false;
             flaxViewMode = 'browse';
+            flaxFeedSort = 'created';
+            flaxFeedCache = null;
         }
         super.activate(container, options);
         updateViewModeUI();
